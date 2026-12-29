@@ -1445,13 +1445,20 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         &mut self,
         tbl_info: &tidb_model::GoShared<tidb_model::TableInfo>,
     ) -> Result<bool, PlanError> {
-        let (table_id, column_ids): (i64, Vec<i64>) = {
-            let info = tbl_info.read();
-            (info.id, info.columns.iter_deref().map(|col| col.read().id).collect())
-        };
+        let table_id = tbl_info.read().id;
         if let Some(found) = self.masking_policy_tables.get(&table_id) {
             return Ok(*found);
         }
+        // Visit the columns in place: `iter_deref` clones the slice header
+        // and every column's shared handle, atomic increments (and decrements)
+        // on cache lines every session planning the same table shares, which
+        // under a few hundred concurrent sessions made this check a quarter
+        // of all CPU.
+        let mut column_ids = Vec::new();
+        let _ = tbl_info.read().columns.visit_deref(|_, col| {
+            column_ids.push(col.id);
+            std::ops::ControlFlow::<()>::Continue(())
+        });
         let mut found = false;
         for column_id in column_ids {
             if self

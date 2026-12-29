@@ -351,6 +351,13 @@ impl MaskingPolicyCache {
         table_id: i64,
         column_id: i64,
     ) -> Result<Option<MaskingPolicyInfo>, MysqlError> {
+        // Loaded with no policies: every column answers none. The cache sits
+        // on the published schema every session shares, and the planner asks
+        // this for each column of each table it reads, so the common case
+        // must not take the lock (`loaded_empty` is republished under it).
+        if self.loaded_empty.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(None);
+        }
         self.load_masking_policies_if_needed(ctx)?;
         Ok(self
             .lock()
