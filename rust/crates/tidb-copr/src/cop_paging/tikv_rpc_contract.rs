@@ -95,6 +95,46 @@ pub fn build_tikv_unary_request(
     }
 }
 
+/// Go `handleTaskOnce`'s replica read for one unary cop request:
+/// `tikvrpc.NewReplicaReadRequest(..., options.GetTiKVReplicaReadType(
+/// worker.req.ReplicaRead), ...)`, `req.EnableStaleWithMixedReplicaRead()`
+/// for a staleness read, and `tikv.WithMatchLabels(worker.req.MatchStoreLabels)`
+/// when the request carries match labels (a closest read's zone, then
+/// `closest-read-labels` such as host). The busy threshold is the context's
+/// (Go `BusyThresholdMs`). A leader read is the default config.
+#[must_use]
+pub fn tikv_unary_replica_read_config(
+    metadata: &KvRequestMetadata,
+    context: &KvrpcContext,
+) -> tikv_client::ReplicaReadConfig {
+    use tikv_client::ReplicaReadType;
+    let read_type = if metadata.is_staleness {
+        ReplicaReadType::Mixed
+    } else {
+        match map_replica_read_type(metadata.replica_read.raw()) {
+            ClientReplicaReadType::Leader => ReplicaReadType::Leader,
+            ClientReplicaReadType::Follower => ReplicaReadType::Follower,
+            ClientReplicaReadType::Mixed => ReplicaReadType::Mixed,
+            ClientReplicaReadType::Learner => ReplicaReadType::Learner,
+            ClientReplicaReadType::PreferLeader => ReplicaReadType::PreferLeader,
+        }
+    };
+    tikv_client::ReplicaReadConfig {
+        read_type,
+        stale_read: metadata.is_staleness,
+        labels: metadata
+            .match_store_labels
+            .iter()
+            .map(|label| tikv_client::proto::metapb::StoreLabel {
+                key: label.key.clone(),
+                value: label.value.clone(),
+            })
+            .collect(),
+        busy_threshold_ms: context.busy_threshold_ms,
+        ..Default::default()
+    }
+}
+
 pub(super) fn build_tikv_unary_context(
     prepared: &PreparedCopReadTask,
     metadata: &KvRequestMetadata,
@@ -201,3 +241,63 @@ pub(crate) fn classify_tikv_unary_response(response: CoprocessorResponse) -> Cop
     CopReadTaskResponse::success(response)
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn label(key: &str, value: &str) -> tidb_kv::StoreLabel {
+        tidb_kv::StoreLabel { key: key.to_owned(), value: value.to_owned() }
+    }
+
+    /// tidb-one: Go `handleTaskOnce` sends a stale cop request as a mixed
+    /// stale read with the request's match labels, so the sender picks the
+    /// closest (same-host) replica instead of the leader.
+    #[test]
+    fn a_stale_closest_request_selects_its_replica_by_match_labels() {
+        let mut metadata = KvRequestMetadata::default();
+        metadata.is_staleness = true;
+        metadata.replica_read = tidb_kv::ReplicaReadType::Closest;
+        metadata.match_store_labels = vec![label("zone", "z1"), label("host", "h1")];
+        let context = KvrpcContext { busy_threshold_ms: 7, ..KvrpcContext::default() };
+        let config = tikv_unary_replica_read_config(&metadata, &context);
+        assert_eq!(config.read_type, tikv_client::ReplicaReadType::Mixed);
+        assert!(config.stale_read);
+        assert_eq!(
+            config.labels.iter().map(|l| (l.key.as_str(), l.value.as_str())).collect::<Vec<_>>(),
+            [("zone", "z1"), ("host", "h1")]
+        );
+        assert_eq!(config.busy_threshold_ms, 7);
+
+        // A stale read without closest-replicas is still a mixed stale read
+        // (Go `EnableStaleWithMixedReplicaRead`), with no labels.
+        metadata.replica_read = tidb_kv::ReplicaReadType::Leader;
+        metadata.match_store_labels.clear();
+        let config = tikv_unary_replica_read_config(&metadata, &KvrpcContext::default());
+        assert_eq!(config.read_type, tikv_client::ReplicaReadType::Mixed);
+        assert!(config.stale_read);
+        assert!(config.labels.is_empty());
+    }
+
+    /// A non-stale closest read is a mixed replica read with its labels; a
+    /// leader read is the sender's default.
+    #[test]
+    fn a_fresh_request_keeps_its_replica_read_type() {
+        let mut metadata = KvRequestMetadata::default();
+        metadata.replica_read = tidb_kv::ReplicaReadType::Closest;
+        metadata.match_store_labels = vec![label("zone", "z1")];
+        let config = tikv_unary_replica_read_config(&metadata, &KvrpcContext::default());
+        assert_eq!(config.read_type, tikv_client::ReplicaReadType::Mixed);
+        assert!(!config.stale_read);
+        assert_eq!(config.labels.len(), 1);
+
+        let config =
+            tikv_unary_replica_read_config(&KvRequestMetadata::default(), &KvrpcContext::default());
+        assert_eq!(config, tikv_client::ReplicaReadConfig::default());
+
+        metadata.match_store_labels.clear();
+        metadata.replica_read = tidb_kv::ReplicaReadType::Follower;
+        let config = tikv_unary_replica_read_config(&metadata, &KvrpcContext::default());
+        assert_eq!(config.read_type, tikv_client::ReplicaReadType::Follower);
+    }
+}

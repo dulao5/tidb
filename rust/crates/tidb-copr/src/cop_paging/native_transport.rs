@@ -56,7 +56,9 @@ use tidb_kv::TransportRequest;
 use crate::cop_store::{CopBackoffer, NativeCopSend, NativeCopStore};
 use tidb_kv::lock::SnapshotLockSet;
 
-use super::tikv_rpc_contract::{build_tikv_unary_context, classify_tikv_unary_response};
+use super::tikv_rpc_contract::{
+    build_tikv_unary_context, classify_tikv_unary_response, tikv_unary_replica_read_config,
+};
 use super::{
     BatchedRemain, BatchedRemainCause, CopPagingState, CopReadTaskError, CopReadTaskResponse,
     CopReadTaskRuntime, CopRuntimeConfig,
@@ -393,6 +395,9 @@ struct PreparedDispatch {
     attempt_id: u64,
     prepared: Arc<super::PreparedCopReadTask>,
     context: tidb_proto::KvrpcContext,
+    /// The request's replica read (Go `req.ReplicaReadType`, stale read and
+    /// `WithMatchLabels`), which the sender selects the replica by.
+    replica_read: tikv_client::ReplicaReadConfig,
     region: (u64, u64, u64),
     rpc_timeout: Duration,
     predicted_read_bytes: u64,
@@ -609,12 +614,16 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
                 .get_or_insert_with(|| Arc::new(tikv_client::RegionRequestRuntimeStats::new())),
         );
         let rpc_timeout = timeout.min(tidb_kv::rpc::time_until_deadline(&self.shared.call));
+        // Go `handleTaskOnce`: the request's replica read type, stale read
+        // and match-label selector option.
+        let replica_read = tikv_unary_replica_read_config(&self.shared.metadata, &context);
         let send_started = std::time::Instant::now();
         Ok(PreparedDispatch {
             logical_task_id,
             attempt_id,
             prepared,
             context,
+            replica_read,
             region,
             rpc_timeout,
             predicted_read_bytes,
@@ -638,6 +647,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             attempt_id,
             prepared: _,
             context,
+            replica_read: _,
             region,
             rpc_timeout: _,
             predicted_read_bytes: _,
@@ -747,6 +757,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
                 &self.shared.kv_context,
                 Some(Arc::clone(&state.req_stats)),
                 state.predicted_read_bytes,
+                &state.replica_read,
             )
         };
         self.finish_dispatch(state, sent)
@@ -1820,6 +1831,7 @@ mod pre_charge_hint_tests {
             _kv_context: &tidb_kv::StatementKvContext,
             _stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
             predicted_read_bytes: u64,
+            _replica_read: &tikv_client::ReplicaReadConfig,
         ) -> Result<NativeCopSend, tikv_client::Error> {
             let mut hints = self.hints.lock().unwrap();
             hints.push(predicted_read_bytes);

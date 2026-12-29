@@ -70,8 +70,11 @@ pub trait NativeCopStore: Send + Sync + 'static {
         stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
     ) -> Result<NativeCopSend, tikv_client::Error>;
 
-    /// Sends a prepared envelope with the transport's final request context
-    /// and Go `req.PredictedReadBytes` (`copIteratorWorker.predictedReadBytes`).
+    /// Sends a prepared envelope with the transport's final request context,
+    /// Go `req.PredictedReadBytes` (`copIteratorWorker.predictedReadBytes`)
+    /// and the request's replica read (Go `req.ReplicaReadType`,
+    /// `req.EnableStaleWithMixedReplicaRead()` and the
+    /// `tikv.WithMatchLabels(worker.req.MatchStoreLabels)` selector option).
     #[allow(clippy::too_many_arguments)]
     fn send_prepared(
         &self,
@@ -83,8 +86,9 @@ pub trait NativeCopStore: Send + Sync + 'static {
         kv_context: &tidb_kv::StatementKvContext,
         stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
         predicted_read_bytes: u64,
+        replica_read: &tikv_client::ReplicaReadConfig,
     ) -> Result<NativeCopSend, tikv_client::Error> {
-        let _ = predicted_read_bytes;
+        let _ = (predicted_read_bytes, replica_read);
         let mut request = request.to_proto();
         request.context = Some(context.clone());
         self.send(backoffer, request, region, timeout, kv_context, stats)
@@ -177,6 +181,11 @@ where
     }
 }
 
+/// Go `worker.kvclient.SendReqCtx(bo, req, task.region, timeout,
+/// getEndpointType(task.storeType), task.storeAddr, ops...)`: the request's
+/// replica read selects the replica (a stale or closest read goes to the
+/// replica its match labels prefer, e.g. this node's own store).
+#[allow(clippy::too_many_arguments)]
 fn send_coprocessor_request<PdC: tikv_client::PdClient>(
     store: &TikvStore<PdC>,
     backoffer: &CopBackoffer,
@@ -186,6 +195,7 @@ fn send_coprocessor_request<PdC: tikv_client::PdClient>(
     kv_context: &tidb_kv::StatementKvContext,
     stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
     predicted_read_bytes: u64,
+    replica_read: tikv_client::ReplicaReadConfig,
 ) -> Result<NativeCopSend, tikv_client::Error> {
     let region = tikv_client::RegionVerId {
         id: region.0,
@@ -204,6 +214,7 @@ fn send_coprocessor_request<PdC: tikv_client::PdClient>(
                 timeout,
                 stats,
                 predicted_read_bytes,
+                replica_read,
             )
         };
         match kv_context.trace_context() {
@@ -213,7 +224,15 @@ fn send_coprocessor_request<PdC: tikv_client::PdClient>(
     } else {
         let send = store
             .store()
-            .send_req_ctx_with_stats(Arc::clone(backoffer), request, &region, timeout, stats, predicted_read_bytes);
+            .send_req_ctx_with_stats(
+            Arc::clone(backoffer),
+            request,
+            &region,
+            timeout,
+            stats,
+            predicted_read_bytes,
+            replica_read,
+        );
         store.block_on_client(with_statement_kv_context(kv_context, send))
     };
     match sent {
@@ -271,7 +290,17 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
             }
             _ => request,
         };
-        send_coprocessor_request(self, backoffer, request, region, timeout, kv_context, stats, 0)
+        send_coprocessor_request(
+            self,
+            backoffer,
+            request,
+            region,
+            timeout,
+            kv_context,
+            stats,
+            0,
+            tikv_client::ReplicaReadConfig::default(),
+        )
     }
 
     fn send_prepared(
@@ -284,10 +313,21 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
         kv_context: &tidb_kv::StatementKvContext,
         stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
         predicted_read_bytes: u64,
+        replica_read: &tikv_client::ReplicaReadConfig,
     ) -> Result<NativeCopSend, tikv_client::Error> {
         let mut request = request.to_proto_for_keyspace(self.store().keyspace())?;
         request.context = Some(context.clone());
-        send_coprocessor_request(self, backoffer, request, region, timeout, kv_context, stats, predicted_read_bytes)
+        send_coprocessor_request(
+            self,
+            backoffer,
+            request,
+            region,
+            timeout,
+            kv_context,
+            stats,
+            predicted_read_bytes,
+            replica_read.clone(),
+        )
     }
 
     fn resolve_lock(

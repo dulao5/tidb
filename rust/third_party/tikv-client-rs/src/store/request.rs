@@ -1693,6 +1693,23 @@ impl Request for coprocessor::Request {
             .map_or(0, |context| context.max_execution_duration_ms)
     }
 
+    // tidb-one: the replica selector's choice for this attempt (client-go
+    // sets `req.ReplicaRead` / `req.StaleRead` from the selected replica: a
+    // stale read retried at the leader is no longer stale), as for the KV
+    // reads. A leader read with no replica-read config keeps both false,
+    // which is what the cop worker's context already says.
+    fn set_replica_read(&mut self, replica_read: bool) {
+        self.context.get_or_insert_with(Default::default).replica_read = replica_read;
+    }
+
+    fn set_stale_read(&mut self, stale_read: bool) {
+        self.context.get_or_insert_with(Default::default).stale_read = stale_read;
+    }
+
+    fn set_busy_threshold_ms(&mut self, busy_threshold_ms: u32) {
+        self.context.get_or_insert_with(Default::default).busy_threshold_ms = busy_threshold_ms;
+    }
+
     fn tikv_context(&self) -> Option<&kvrpcpb::Context> {
         self.context.as_ref()
     }

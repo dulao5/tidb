@@ -1118,6 +1118,162 @@ index 00e32e5765..c0bbf5d959 100644
                      is_slow: false,
                      liveness: ReplicaLiveness::Unreachable,
                      attempts: 1,
+diff --git a/src/region_request.rs b/src/region_request.rs
+index 7df0531dd4..a8c2b5b5f0 100644
+--- a/src/region_request.rs
++++ b/src/region_request.rs
+@@ -1162,11 +1162,23 @@ where
+     Req: crate::request::KvRequest + crate::request::Shardable<Shard = ()>,
+     Req::Response: crate::store::HasRegionError,
+ {
+-    send_req_ctx_with_stats(pd_client, keyspace, request, backoffer, timeout, None, 0).await
++    send_req_ctx_with_stats(
++        pd_client,
++        keyspace,
++        request,
++        backoffer,
++        timeout,
++        None,
++        0,
++        crate::ReplicaReadConfig::default(),
++    )
++    .await
+ }
+
+ /// [`send_req_ctx`] with client-go's `RegionRequestSender.Stats`: every
+-/// physical RPC the send makes (retries included) is recorded in `stats`.
++/// physical RPC the send makes (retries included) is recorded in `stats`,
++/// and the request's replica read (`req.ReplicaReadType`, `req.StaleRead`,
++/// `tikv.WithMatchLabels`) in `replica_read`.
+ pub async fn send_req_ctx_with_stats<PdC, Req>(
+     pd_client: std::sync::Arc<PdC>,
+     keyspace: crate::request::Keyspace,
+@@ -1175,6 +1187,7 @@ pub async fn send_req_ctx_with_stats<PdC, Req>(
+     timeout: Duration,
+     stats: Option<std::sync::Arc<RegionRequestRuntimeStats>>,
+     predicted_read_bytes: u64,
++    replica_read: crate::ReplicaReadConfig,
+ ) -> crate::Result<(Req::Response, Option<crate::store::StoreAddr>)>
+ where
+     PdC: crate::pd::PdClient,
+@@ -1186,7 +1199,7 @@ where
+         return injected.map(|response| (response, None));
+     }
+     let caller = SendReqCaller::of(&*backoffer.lock().await);
+-    let plan = send_req_plan(pd_client, keyspace, request, backoffer, caller, timeout, stats, predicted_read_bytes);
++    let plan = send_req_plan(pd_client, keyspace, request, backoffer, caller, timeout, stats, predicted_read_bytes, replica_read);
+     // This sender owns the plan and backoffer for the lifetime of the call.
+     let (responses, address) = Box::pin(plan.execute_once_with_target()).await?;
+     Ok((only_response(responses)?, address))
+@@ -1203,6 +1216,7 @@ pub fn send_req_ctx_with_stats_blocking<PdC, Req>(
+     timeout: Duration,
+     stats: Option<std::sync::Arc<RegionRequestRuntimeStats>>,
+     predicted_read_bytes: u64,
++    replica_read: crate::ReplicaReadConfig,
+ ) -> crate::Result<(Req::Response, Option<crate::store::StoreAddr>)>
+ where
+     PdC: crate::pd::PdClient,
+@@ -1214,7 +1228,7 @@ where
+         return injected.map(|response| (response, None));
+     }
+     let caller = SendReqCaller::of(&crate::go::block_on(backoffer.lock()));
+-    let plan = send_req_plan(pd_client, keyspace, request, backoffer, caller, timeout, stats, predicted_read_bytes);
++    let plan = send_req_plan(pd_client, keyspace, request, backoffer, caller, timeout, stats, predicted_read_bytes, replica_read);
+     let (responses, address) = plan.execute_once_with_target_blocking()?;
+     Ok((only_response(responses)?, address))
+ }
+@@ -1245,6 +1259,7 @@ fn send_req_plan<PdC, Req>(
+     timeout: Duration,
+     stats: Option<std::sync::Arc<RegionRequestRuntimeStats>>,
+     predicted_read_bytes: u64,
++    replica_read: crate::ReplicaReadConfig,
+ ) -> crate::request::plan::RetryableMultiRegion<
+     crate::request::plan::Dispatch<Req>,
+     PdC,
+@@ -1267,6 +1282,13 @@ where
+         .request_timeout(timeout)
+         .region_request_runtime_stats(stats)
+         .predicted_read_bytes(predicted_read_bytes);
++    // client-go `SendReqCtx(bo, req, region, timeout, et, addr, opts...)`:
++    // the request's `ReplicaReadType` / `StaleRead` and the caller's store
++    // selector options (`WithMatchLabels`) pick the replica. A leader read
++    // keeps the builder's default.
++    if replica_read != crate::ReplicaReadConfig::default() {
++        builder = builder.replica_read(replica_read);
++    }
+     // client-go runs the ctx's interceptors around every RPC the sender
+     // issues (`interceptor.GetRPCInterceptorFromCtx`).
+     if let Some(interceptors) = caller.interceptor {
+@@ -1401,6 +1423,69 @@ mod send_req_tests {
+         }
+     }
+
++    /// tidb-one: client-go's cop worker sends a stale read with
++    /// `req.EnableStaleWithMixedReplicaRead()` and `tikv.WithMatchLabels`;
++    /// the sender picks the replica from that, not the leader, and stamps the
++    /// chosen peer and the stale-read bit on the context. Without a replica
++    /// read the leader is read as before.
++    #[tokio::test]
++    async fn a_coprocessor_send_reads_the_replica_its_replica_read_selects() {
++        let mut region = MockPdClient::region1();
++        let leader = metapb::Peer { id: 1, store_id: 41, ..Default::default() };
++        let follower = metapb::Peer { id: 2, store_id: 42, ..Default::default() };
++        region.region.peers = vec![leader.clone(), follower.clone()];
++        region.leader = Some(leader);
++        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
++        let record = Arc::clone(&seen);
++        let pd = Arc::new(MockPdClient::with_client_and_regions(
++            MockKvClient::with_dispatch_hook(move |request: &dyn Any| {
++                let context = request
++                    .downcast_ref::<coprocessor::Request>()
++                    .unwrap()
++                    .context
++                    .clone()
++                    .unwrap();
++                record.lock().unwrap().push((
++                    context.peer.map(|peer| peer.store_id),
++                    context.stale_read,
++                ));
++                Ok(Box::new(coprocessor::Response::default()) as Box<dyn Any>)
++            }),
++            vec![region],
++        ));
++        let stale = crate::ReplicaReadConfig {
++            read_type: crate::ReplicaReadType::Mixed,
++            stale_read: true,
++            labels: vec![metapb::StoreLabel { key: "zone".into(), value: "z1".into() }],
++            ..Default::default()
++        };
++        for replica_read in [stale, crate::ReplicaReadConfig::default()] {
++            let backoffer = Arc::new(tokio::sync::Mutex::new(crate::retry::RetryBackoffer::new(
++                crate::async_util::Cancellation::default(),
++                1_000,
++            )));
++            super::send_req_ctx_with_stats(
++                pd.clone(),
++                Keyspace::Disable,
++                request_to_region1(0),
++                backoffer,
++                Duration::from_secs(1),
++                None,
++                0,
++                replica_read,
++            )
++            .await
++            .unwrap();
++        }
++        let seen = seen.lock().unwrap().clone();
++        if cfg!(feature = "nextgen") {
++            // NextGen reads the leader only (`for_source_build`).
++            assert_eq!(seen, [(Some(41), false), (Some(41), false)]);
++        } else {
++            assert_eq!(seen, [(Some(42), true), (Some(41), false)]);
++        }
++    }
++
+     /// client-go's sender retries a busy server itself; the caller sees the
+     /// answer.
+     #[tokio::test]
 diff --git a/src/retry.rs b/src/retry.rs
 index 1763c93a02..077da56773 100644
 --- a/src/retry.rs
@@ -1611,8 +1767,36 @@ index d8c26a92ce..b5c3c8a2b7 100644
      /// client-go `ToBatchCommandsRequest` over `request`, with the
      /// resource-control interceptor's `patch` and the default request origin
      /// applied to what is sent (client-go's `tikvrpc.Request` carries them in
+diff --git a/src/store/request.rs b/src/store/request.rs
+index 3b1691b2af..f5c0a1370d 100644
+--- a/src/store/request.rs
++++ b/src/store/request.rs
+@@ -1693,6 +1693,23 @@ impl Request for coprocessor::Request {
+             .map_or(0, |context| context.max_execution_duration_ms)
+     }
+
++    // tidb-one: the replica selector's choice for this attempt (client-go
++    // sets `req.ReplicaRead` / `req.StaleRead` from the selected replica: a
++    // stale read retried at the leader is no longer stale), as for the KV
++    // reads. A leader read with no replica-read config keeps both false,
++    // which is what the cop worker's context already says.
++    fn set_replica_read(&mut self, replica_read: bool) {
++        self.context.get_or_insert_with(Default::default).replica_read = replica_read;
++    }
++
++    fn set_stale_read(&mut self, stale_read: bool) {
++        self.context.get_or_insert_with(Default::default).stale_read = stale_read;
++    }
++
++    fn set_busy_threshold_ms(&mut self, busy_threshold_ms: u32) {
++        self.context.get_or_insert_with(Default::default).busy_threshold_ms = busy_threshold_ms;
++    }
++
+     fn tikv_context(&self) -> Option<&kvrpcpb::Context> {
+         self.context.as_ref()
+     }
 diff --git a/src/tikv.rs b/src/tikv.rs
-index d568ee3efc..af11c18e5d 100644
+index d568ee3efc..7437f27435 100644
 --- a/src/tikv.rs
 +++ b/src/tikv.rs
 @@ -1248,6 +1248,18 @@ impl<PdC: PdClient> Clone for KvStore<PdC> {
@@ -1634,6 +1818,58 @@ index d568ee3efc..af11c18e5d 100644
  impl KvStore {
      pub async fn new<S: Into<String>>(pd_endpoints: Vec<S>) -> Result<Self> {
          Self::new_with_config(pd_endpoints, Config::default()).await
+@@ -1461,7 +1473,9 @@ impl<PdC: PdClient> KvStore<PdC> {
+
+     /// [`Self::send_req_ctx`] recording every physical RPC in `stats`
+     /// (client-go `RegionRequestSender.Stats`), with the caller's
+-    /// `tikvrpc.Request.PredictedReadBytes` resource-control hint.
++    /// `tikvrpc.Request.PredictedReadBytes` resource-control hint and the
++    /// request's replica read (`ReplicaReadType`, `StaleRead`, the
++    /// `WithMatchLabels` selector option; the default is a leader read).
+     pub async fn send_req_ctx_with_stats<Req>(
+         &self,
+         backoffer: Arc<tokio::sync::Mutex<crate::retry::RetryBackoffer>>,
+@@ -1470,6 +1484,7 @@ impl<PdC: PdClient> KvStore<PdC> {
+         timeout: Duration,
+         stats: Option<Arc<crate::RegionRequestRuntimeStats>>,
+         predicted_read_bytes: u64,
++        replica_read: crate::ReplicaReadConfig,
+     ) -> Result<(Req::Response, Option<crate::store::StoreAddr>)>
+     where
+         Req: crate::request::KvRequest + crate::request::RegionPinned,
+@@ -1484,6 +1499,7 @@ impl<PdC: PdClient> KvStore<PdC> {
+             timeout,
+             stats,
+             predicted_read_bytes,
++            replica_read,
+         )
+         .await
+     }
+@@ -1497,6 +1513,7 @@ impl<PdC: PdClient> KvStore<PdC> {
+         timeout: Duration,
+         stats: Option<Arc<crate::RegionRequestRuntimeStats>>,
+         predicted_read_bytes: u64,
++        replica_read: crate::ReplicaReadConfig,
+     ) -> Result<(Req::Response, Option<crate::store::StoreAddr>)>
+     where
+         Req: crate::request::KvRequest + crate::request::RegionPinned,
+@@ -1511,6 +1528,7 @@ impl<PdC: PdClient> KvStore<PdC> {
+             timeout,
+             stats,
+             predicted_read_bytes,
++            replica_read,
+         )
+     }
+
+@@ -3709,7 +3727,7 @@ mod tests {
+             1_000,
+         )));
+         let result = store
+-            .send_req_ctx_with_stats(backoffer, request, &region_id, Duration::from_secs(5), None, 4096)
++            .send_req_ctx_with_stats(backoffer, request, &region_id, Duration::from_secs(5), None, 4096, Default::default())
+             .await;
+         crate::disable_resource_control();
+         crate::unset_resource_control_interceptor();
 diff --git a/src/transaction/client.rs b/src/transaction/client.rs
 index 72ec078000..ac96a82f9c 100644
 --- a/src/transaction/client.rs

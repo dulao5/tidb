@@ -1162,11 +1162,23 @@ where
     Req: crate::request::KvRequest + crate::request::Shardable<Shard = ()>,
     Req::Response: crate::store::HasRegionError,
 {
-    send_req_ctx_with_stats(pd_client, keyspace, request, backoffer, timeout, None, 0).await
+    send_req_ctx_with_stats(
+        pd_client,
+        keyspace,
+        request,
+        backoffer,
+        timeout,
+        None,
+        0,
+        crate::ReplicaReadConfig::default(),
+    )
+    .await
 }
 
 /// [`send_req_ctx`] with client-go's `RegionRequestSender.Stats`: every
-/// physical RPC the send makes (retries included) is recorded in `stats`.
+/// physical RPC the send makes (retries included) is recorded in `stats`,
+/// and the request's replica read (`req.ReplicaReadType`, `req.StaleRead`,
+/// `tikv.WithMatchLabels`) in `replica_read`.
 pub async fn send_req_ctx_with_stats<PdC, Req>(
     pd_client: std::sync::Arc<PdC>,
     keyspace: crate::request::Keyspace,
@@ -1175,6 +1187,7 @@ pub async fn send_req_ctx_with_stats<PdC, Req>(
     timeout: Duration,
     stats: Option<std::sync::Arc<RegionRequestRuntimeStats>>,
     predicted_read_bytes: u64,
+    replica_read: crate::ReplicaReadConfig,
 ) -> crate::Result<(Req::Response, Option<crate::store::StoreAddr>)>
 where
     PdC: crate::pd::PdClient,
@@ -1186,7 +1199,7 @@ where
         return injected.map(|response| (response, None));
     }
     let caller = SendReqCaller::of(&*backoffer.lock().await);
-    let plan = send_req_plan(pd_client, keyspace, request, backoffer, caller, timeout, stats, predicted_read_bytes);
+    let plan = send_req_plan(pd_client, keyspace, request, backoffer, caller, timeout, stats, predicted_read_bytes, replica_read);
     // This sender owns the plan and backoffer for the lifetime of the call.
     let (responses, address) = Box::pin(plan.execute_once_with_target()).await?;
     Ok((only_response(responses)?, address))
@@ -1203,6 +1216,7 @@ pub fn send_req_ctx_with_stats_blocking<PdC, Req>(
     timeout: Duration,
     stats: Option<std::sync::Arc<RegionRequestRuntimeStats>>,
     predicted_read_bytes: u64,
+    replica_read: crate::ReplicaReadConfig,
 ) -> crate::Result<(Req::Response, Option<crate::store::StoreAddr>)>
 where
     PdC: crate::pd::PdClient,
@@ -1214,7 +1228,7 @@ where
         return injected.map(|response| (response, None));
     }
     let caller = SendReqCaller::of(&crate::go::block_on(backoffer.lock()));
-    let plan = send_req_plan(pd_client, keyspace, request, backoffer, caller, timeout, stats, predicted_read_bytes);
+    let plan = send_req_plan(pd_client, keyspace, request, backoffer, caller, timeout, stats, predicted_read_bytes, replica_read);
     let (responses, address) = plan.execute_once_with_target_blocking()?;
     Ok((only_response(responses)?, address))
 }
@@ -1245,6 +1259,7 @@ fn send_req_plan<PdC, Req>(
     timeout: Duration,
     stats: Option<std::sync::Arc<RegionRequestRuntimeStats>>,
     predicted_read_bytes: u64,
+    replica_read: crate::ReplicaReadConfig,
 ) -> crate::request::plan::RetryableMultiRegion<
     crate::request::plan::Dispatch<Req>,
     PdC,
@@ -1267,6 +1282,13 @@ where
         .request_timeout(timeout)
         .region_request_runtime_stats(stats)
         .predicted_read_bytes(predicted_read_bytes);
+    // client-go `SendReqCtx(bo, req, region, timeout, et, addr, opts...)`:
+    // the request's `ReplicaReadType` / `StaleRead` and the caller's store
+    // selector options (`WithMatchLabels`) pick the replica. A leader read
+    // keeps the builder's default.
+    if replica_read != crate::ReplicaReadConfig::default() {
+        builder = builder.replica_read(replica_read);
+    }
     // client-go runs the ctx's interceptors around every RPC the sender
     // issues (`interceptor.GetRPCInterceptorFromCtx`).
     if let Some(interceptors) = caller.interceptor {
@@ -1398,6 +1420,69 @@ mod send_req_tests {
                     .unwrap();
             })
             .await;
+        }
+    }
+
+    /// tidb-one: client-go's cop worker sends a stale read with
+    /// `req.EnableStaleWithMixedReplicaRead()` and `tikv.WithMatchLabels`;
+    /// the sender picks the replica from that, not the leader, and stamps the
+    /// chosen peer and the stale-read bit on the context. Without a replica
+    /// read the leader is read as before.
+    #[tokio::test]
+    async fn a_coprocessor_send_reads_the_replica_its_replica_read_selects() {
+        let mut region = MockPdClient::region1();
+        let leader = metapb::Peer { id: 1, store_id: 41, ..Default::default() };
+        let follower = metapb::Peer { id: 2, store_id: 42, ..Default::default() };
+        region.region.peers = vec![leader.clone(), follower.clone()];
+        region.leader = Some(leader);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        let pd = Arc::new(MockPdClient::with_client_and_regions(
+            MockKvClient::with_dispatch_hook(move |request: &dyn Any| {
+                let context = request
+                    .downcast_ref::<coprocessor::Request>()
+                    .unwrap()
+                    .context
+                    .clone()
+                    .unwrap();
+                record.lock().unwrap().push((
+                    context.peer.map(|peer| peer.store_id),
+                    context.stale_read,
+                ));
+                Ok(Box::new(coprocessor::Response::default()) as Box<dyn Any>)
+            }),
+            vec![region],
+        ));
+        let stale = crate::ReplicaReadConfig {
+            read_type: crate::ReplicaReadType::Mixed,
+            stale_read: true,
+            labels: vec![metapb::StoreLabel { key: "zone".into(), value: "z1".into() }],
+            ..Default::default()
+        };
+        for replica_read in [stale, crate::ReplicaReadConfig::default()] {
+            let backoffer = Arc::new(tokio::sync::Mutex::new(crate::retry::RetryBackoffer::new(
+                crate::async_util::Cancellation::default(),
+                1_000,
+            )));
+            super::send_req_ctx_with_stats(
+                pd.clone(),
+                Keyspace::Disable,
+                request_to_region1(0),
+                backoffer,
+                Duration::from_secs(1),
+                None,
+                0,
+                replica_read,
+            )
+            .await
+            .unwrap();
+        }
+        let seen = seen.lock().unwrap().clone();
+        if cfg!(feature = "nextgen") {
+            // NextGen reads the leader only (`for_source_build`).
+            assert_eq!(seen, [(Some(41), false), (Some(41), false)]);
+        } else {
+            assert_eq!(seen, [(Some(42), true), (Some(41), false)]);
         }
     }
 
