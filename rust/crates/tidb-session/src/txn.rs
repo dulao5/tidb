@@ -101,6 +101,11 @@ pub(crate) struct TxnCtx {
     /// masked column, so the data values in the diagnostics of every later
     /// one are redacted until the transaction ends.
     pub(crate) redact_diagnostics: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// tidb-one: a `tidb_one_stale_read_tables` statement run as a whole
+    /// stale read (every table it reads is listed); its reads go to the
+    /// closest replica, as Go `applyOneStaleRead` sends them
+    /// (`kv.ReplicaReadClosest`), whatever `tidb_replica_read` says.
+    pub(crate) one_stale_closest: bool,
 }
 
 impl TxnCtx {
@@ -525,6 +530,7 @@ impl Session {
             begin_stmt,
             is_staleness: false,
             redact_diagnostics: Default::default(),
+            one_stale_closest: false,
         });
     }
 
@@ -936,6 +942,7 @@ impl Session {
             begin_stmt: Some(false),
             is_staleness,
             redact_diagnostics: Default::default(),
+            one_stale_closest: false,
         });
         self.current_tso().publish(ts);
         if let Some(observer) = self.transaction_observer() {

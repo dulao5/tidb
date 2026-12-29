@@ -746,6 +746,30 @@ impl<PdC: PdClient> TikvStore<PdC> {
         }
     }
 
+    /// Go `sessionctx.ValidateSnapshotReadTS(ctx, store, readTS,
+    /// isStaleRead)`: `store.GetOracle().ValidateReadTS(ctx, readTS,
+    /// isStaleRead, &oracle.Option{TxnScope: oracle.GlobalTxnScope})`. A read
+    /// ts at or below the newest timestamp the oracle has seen (its
+    /// low-resolution ts, refreshed in the background and by every TSO this
+    /// node fetches) passes without asking PD; only a newer one waits for a
+    /// TSO (single-flighted), and one above that TSO is a future read
+    /// (client-go `oracle.ErrFutureTSRead`).
+    pub fn validate_read_ts(&self, read_ts: u64, is_stale_read: bool) -> Result<(), String> {
+        let oracle = self.store.get_oracle();
+        let option = tikv_client::oracle::OracleOption {
+            txn_scope: tikv_client::oracle::GLOBAL_TXN_SCOPE.into(),
+        };
+        if let Some(validated) = oracle.validate_read_timestamp_cached(read_ts, is_stale_read, &option) {
+            return validated.map_err(|error| error.to_string());
+        }
+        self.block_on(async move {
+            oracle
+                .validate_read_timestamp(read_ts, is_stale_read, &option)
+                .await
+                .map_err(|error| error.to_string())
+        })
+    }
+
     /// Go `KVStore.CurrentTimestamp(oracle.GlobalTxnScope)`, the timestamp
     /// `KVStore.Begin` takes when given no start timestamp:
     /// `getTimestampWithRetry` on a `TsoMaxBackoff` Backoffer, waited for on

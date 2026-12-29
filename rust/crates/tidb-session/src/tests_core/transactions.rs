@@ -1249,3 +1249,81 @@ fn a_statements_requests_and_locks_carry_its_sql_digest() {
         });
     assert!(carries(&lock), "lock tag {lock:?}");
 }
+
+/// tidb-one `tidb_one_stale_read_tables`: an autocommit SELECT that reads
+/// only listed tables is a stale read as a whole, at the oracle's estimate of
+/// now minus `tidb_one_stale_read_ms` -- no PD TSO for the statement. One
+/// that also reads an unlisted table, or locks, keeps the per-reader path
+/// (the statement TSO, as Go `applyOneStaleRead`).
+#[test]
+fn one_stale_read_tables_reads_an_all_listed_select_stale_without_a_tso() {
+    let mut session = Session::new();
+    session.run("CREATE TABLE os_t (id INT PRIMARY KEY, v INT)").unwrap();
+    session.run("CREATE TABLE os_u (id INT PRIMARY KEY, v INT)").unwrap();
+    session.run("INSERT INTO os_t VALUES (1, 10)").unwrap();
+    session.run("INSERT INTO os_u VALUES (1, 1)").unwrap();
+    let historical = session.shared_catalog().lock().unwrap().clone();
+    let store = session.transaction_store().expect("a node session has a store");
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&reads);
+    session.set_historical_read_provider(Arc::new(move |ts, _, schema| {
+        seen.lock().unwrap().push(ts);
+        Ok(HistoricalRead {
+            catalog: schema.cloned().unwrap_or_else(|| historical.clone()),
+            store: store.clone_box(),
+            timestamp_hold: Arc::new(tidb_kv::ACTIVE_START_TS.hold(ts)),
+        })
+    }));
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let now = tikv_client::oracle::compose_ts(now_ms, 9);
+    session.set_stale_timestamp_provider(Arc::new(move || Ok(now)));
+    session.run("UPDATE os_t SET v = 20 WHERE id = 1").unwrap();
+    session
+        .run("SET tidb_one_stale_read_tables = 'os_t', tidb_one_stale_read_ms = 1500")
+        .unwrap();
+    let stale = tikv_client::oracle::compose_ts(now_ms - 1_500, 0);
+    let names = |names: &[&str]| names.iter().map(|name| (String::new(), (*name).to_owned())).collect::<Vec<_>>();
+    let statement = session.parse_statement("SELECT v FROM os_t WHERE id = 1").unwrap();
+    assert_eq!(session.one_stale_statement_ts(&statement, &names(&["os_t"])), Some(stale));
+    assert_eq!(session.one_stale_statement_ts(&statement, &names(&["os_t", "os_u"])), None);
+    let locking = session.parse_statement("SELECT v FROM os_t WHERE id = 1 FOR UPDATE").unwrap();
+    assert_eq!(session.one_stale_statement_ts(&locking, &names(&["os_t"])), None);
+
+    // (This store's historical reads see the latest commit whatever the ts;
+    // the read ts the statement asks for is what is checked.)
+    session.run("SELECT v FROM os_t WHERE id = 1").unwrap();
+    assert_eq!(*reads.lock().unwrap(), [stale], "the statement is a stale read at the estimate - 1.5s");
+    // A qualified entry matches the current database.
+    session.run("SET tidb_one_stale_read_tables = 'test.os_t'").unwrap();
+    session.run("SELECT v FROM os_t WHERE id = 1").unwrap();
+    assert_eq!(reads.lock().unwrap().len(), 2);
+    reads.lock().unwrap().clear();
+
+    session.run("SET tidb_one_stale_read_tables = 'os_t'").unwrap();
+    // An unlisted table needs the latest data: the statement takes its TSO.
+    session.run("SELECT os_u.v FROM os_t JOIN os_u ON os_t.id = os_u.id").unwrap();
+    // A locking read reads the latest data.
+    assert_eq!(
+        session.run("SELECT v FROM os_t WHERE id = 1 FOR UPDATE").unwrap(),
+        StmtResult::Rows(vec![vec![Datum::Int(20)]])
+    );
+    // A lock in a subquery keeps the statement off the whole-statement route
+    // (its other readers follow the per-reader rule).
+    session.run("SELECT v FROM os_t WHERE id IN (SELECT id FROM os_t FOR UPDATE)").unwrap();
+    // Inside a transaction nothing is stale.
+    session.run("BEGIN").unwrap();
+    assert_eq!(
+        session.run("SELECT v FROM os_t WHERE id = 1").unwrap(),
+        StmtResult::Rows(vec![vec![Datum::Int(20)]])
+    );
+    session.run("COMMIT").unwrap();
+    session.run("SET tidb_one_stale_read_tables = ''").unwrap();
+    assert_eq!(
+        session.run("SELECT v FROM os_t WHERE id = 1").unwrap(),
+        StmtResult::Rows(vec![vec![Datum::Int(20)]])
+    );
+    assert!(reads.lock().unwrap().is_empty(), "no other statement read stale as a whole");
+}

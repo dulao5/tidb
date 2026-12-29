@@ -363,6 +363,19 @@ impl DomainSessions for Domain {
                     .map_err(tidb_driver_error::DriverError::unsupported)?;
                 let (catalog, snapshot) = if let Some(schema) = schema {
                     (schema.clone(), snapshot)
+                } else if let Some(loaded) = historical_catalog.get_by_snapshot_ts(ts) {
+                    // Go `Domain.GetSnapshotInfoSchema`: a read ts the info
+                    // cache already covers (`InfoCache.GetBySnapshotTS`) takes
+                    // its schema from there, reading no meta -- every
+                    // `tidb_read_staleness` statement has a ts of its own.
+                    let built = cluster_session_catalog_with_templates(
+                        &loaded,
+                        Some(Arc::clone(&statistics_view)),
+                        auto_ids.as_ref(),
+                        None,
+                        Some(cached_table_session.as_ref()),
+                    );
+                    (built.catalog, snapshot)
                 } else {
                     let mut metadata = SnapshotMetaSnapshot::new(snapshot);
                     let capacity = globals

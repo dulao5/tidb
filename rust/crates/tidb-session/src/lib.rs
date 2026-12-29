@@ -1877,6 +1877,11 @@ impl Session {
         if !read_only || self.stmt_rc_check_ts() || self.vars.rc_write_check_ts() {
             return tidb_kv::ReplicaReadType::Leader;
         }
+        // tidb-one Go `applyOneStaleRead`: a listed table's stale read goes
+        // to the closest replica (`kv.ReplicaReadClosest`).
+        if self.txn_ctx.as_ref().is_some_and(|txn| txn.one_stale_closest) {
+            return tidb_kv::ReplicaReadType::Closest;
+        }
         if self.stmt_hints.has_replica_read_hint {
             return tidb_kv::ReplicaReadType::from_raw(self.stmt_hints.replica_read);
         }

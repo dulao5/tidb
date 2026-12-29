@@ -1155,14 +1155,16 @@ where
         read_ts: u64,
         resource_group: &str,
     ) -> Result<Box<dyn ClusterSnapshot>, String> {
-        // Validate against this store's timestamp authority before opening any history.
+        // Validate against this store's timestamp authority before opening any history
+        // (Go `sessionctx.ValidateSnapshotReadTS(ctx, store, readTS, true)`, which
+        // every stale read -- `AS OF`, `tidb_read_staleness`, `tidb_txn_read_ts` --
+        // runs). The oracle answers from the newest timestamp it has seen and asks
+        // PD only for a read ts beyond it; opening a current snapshot here spent a
+        // PD TSO on every stale statement. A future read ts is refused with
+        // client-go's `ErrFutureTSRead` text ("cannot set read timestamp to a
+        // future time, readTS: .., currentTS: ..").
         // Native reads retain their ordinary GC visibility check.
-        let current = self.open_snapshot(resource_group)?;
-        let current_ts = current.start_ts();
-        drop(current);
-        if read_ts > current_ts {
-            return Err(format!("cannot set read timestamp to a future time, readTS: {read_ts}, currentTS: {current_ts}"));
-        }
+        self.opener.store().validate_read_ts(read_ts, true)?;
         StatementSnapshot::open_at(
             self.opener_for_resource_group(resource_group),
             read_ts,

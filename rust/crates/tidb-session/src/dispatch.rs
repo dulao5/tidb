@@ -680,6 +680,34 @@ impl tidb_ast::Visitor for StripAsOf {
     }
 }
 
+/// tidb-one: whether `stmt` may run as a whole-statement
+/// `tidb_one_stale_read_tables` stale read: a plain SELECT that takes no
+/// lock. A locking read (`FOR UPDATE`, `FOR SHARE`, `LOCK IN SHARE MODE`,
+/// also in a subquery) reads the latest data (Go `oneStaleReadMs` skips a
+/// reader under `inSelectLockStmt`); its text is checked conservatively, a
+/// literal that spells one only costs the statement this route.
+fn one_stale_statement_shape(stmt: &Stmt) -> bool {
+    let Stmt::Query(query) = stmt else {
+        return false;
+    };
+    if !matches!(query.as_ref(), tidb_ast::QueryStmt::Select(select) if select.lock.is_none()) {
+        return false;
+    }
+    !mentions_locking_read(stmt.original_text())
+}
+
+/// Whether SQL text spells a locking read clause, ignoring case, spacing
+/// and punctuation between its words.
+fn mentions_locking_read(sql: &[u8]) -> bool {
+    let words: Vec<Vec<u8>> = sql
+        .split(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_')
+        .filter(|word| !word.is_empty())
+        .map(<[u8]>::to_ascii_lowercase)
+        .collect();
+    let spells = |clause: &[&[u8]]| words.windows(clause.len()).any(|window| window.iter().zip(clause).all(|(w, c)| w == c));
+    spells(&[b"for", b"update"]) || spells(&[b"for", b"share"]) || spells(&[b"lock", b"in", b"share", b"mode"])
+}
+
 fn reads_as_select(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Query(_) => true,
@@ -1810,6 +1838,12 @@ impl Session {
         is_staleness: bool,
     ) -> Result<PendingExecution, DriverError> {
         self.open_stale_transaction(ts, is_staleness)?;
+        self.execute_stale_statement(stripped)
+    }
+
+    /// The statement of [`Self::run_statement_as_of`] in the stale
+    /// transaction just opened.
+    fn execute_stale_statement(&mut self, stripped: Stmt) -> Result<PendingExecution, DriverError> {
         match self.execute_parsed_statement_inner("", stripped, None, None, None, None) {
             Ok(PendingExecution::Query(mut query)) => {
                 query.transaction_end = if self.is_autocommit() || self.vars.snapshot_ts() != 0 {
@@ -1824,6 +1858,50 @@ impl Session {
                 outcome
             }
         }
+    }
+
+    /// tidb-one `tidb_one_stale_read_tables`: the read ts of an autocommit,
+    /// non-locking SELECT whose every table is listed, `None` for any other
+    /// statement (whose listed tables' readers read stale on their own,
+    /// [`tidb_executor::table_reader`]'s `one_stale_ms`, at the statement
+    /// TSO minus the staleness, as Go `applyOneStaleRead` does).
+    ///
+    /// Go reads a listed table at `ExtractPhysical(stmt read ts) - ms`, so
+    /// every statement still takes a TSO from PD. When nothing of the
+    /// statement needs the latest data, the ts is the oracle's estimate of
+    /// now (client-go `GetStaleTimestamp(ctx, scope, 0)`: the newest TSO this
+    /// node has seen plus the time since it arrived) minus `ms`, which needs
+    /// no PD request; the snapshot validates it against that TSO
+    /// (`ValidateReadTS`), so it is never in the future of a TSO PD handed out.
+    pub(crate) fn one_stale_statement_ts(&self, stmt: &Stmt, table_names: &[(String, String)]) -> Option<u64> {
+        if self.historical_read_provider.is_none() || table_names.is_empty() || !self.is_autocommit() {
+            return None;
+        }
+        let read = self.vars.one_stale_read()?;
+        if !one_stale_statement_shape(stmt) {
+            return None;
+        }
+        let current_db = self.vars.current_db.as_str();
+        let all_listed = table_names.iter().all(|(db, table)| {
+            let db = if db.is_empty() { current_db } else { db.as_str() };
+            !db.is_empty() && read.tables.contains(Some(db), table)
+        });
+        if !all_listed {
+            return None;
+        }
+        let now = (self.stale_timestamp_provider.as_ref()?)().ok()?;
+        tidb_variable::one_stale_read::stale_start_ts(now, read.ms)
+    }
+
+    /// [`Self::run_statement_as_of`] for a whole-statement
+    /// `tidb_one_stale_read_tables` read: a stale read whose reads go to the
+    /// closest replica (Go `applyOneStaleRead`'s `kv.ReplicaReadClosest`).
+    fn run_statement_as_of_closest(&mut self, ts: u64, stripped: Stmt) -> Result<PendingExecution, DriverError> {
+        self.open_stale_transaction(ts, true)?;
+        if let Some(txn) = self.txn_ctx.as_mut() {
+            txn.one_stale_closest = true;
+        }
+        self.execute_stale_statement(stripped)
     }
 
     #[inline(never)] // seldom run: kept out of its hot caller
@@ -2082,6 +2160,12 @@ impl Session {
                 // `tidb_snapshot` comes first and is no staleness read.
                 let is_staleness = self.vars.snapshot_ts() == 0;
                 return self.run_statement_as_of(ts, stmt, is_staleness);
+            }
+            // tidb-one: a SELECT that reads only `tidb_one_stale_read_tables`
+            // tables is a stale read as a whole, at a ts computed here
+            // without a PD TSO.
+            if let Some(ts) = self.one_stale_statement_ts(&stmt, &scan.table_names) {
+                return self.run_statement_as_of_closest(ts, stmt);
             }
         }
         // Go `DDLExec.executeCreateView` preprocesses the view's SELECT as a
@@ -3871,5 +3955,21 @@ impl CachedDmlPreprocess {
         if let Ok(mut spare) = self.spare.try_lock() {
             *spare = Some(tree);
         }
+    }
+}
+
+#[cfg(test)]
+mod one_stale_statement_tests {
+    use super::mentions_locking_read;
+
+    #[test]
+    fn locking_read_clauses_are_spelled_in_any_case_and_spacing() {
+        assert!(mentions_locking_read(b"select v from t where id=1 for update"));
+        assert!(mentions_locking_read(b"SELECT v FROM t FOR\n  UPDATE NOWAIT;"));
+        assert!(mentions_locking_read(b"select * from (select * from t for share) x"));
+        assert!(mentions_locking_read(b"select * from t lock  in share mode"));
+        assert!(!mentions_locking_read(b"select for_update, updated from t"));
+        assert!(!mentions_locking_read(b"select v from t where id in (1,2,3)"));
+        assert!(!mentions_locking_read(b"select v from information_schema.tables"));
     }
 }
