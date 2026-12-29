@@ -599,10 +599,13 @@ impl RequestBuilder {
         if request.replica_read.is_closest_read()
             && request.read_replica_scope != GLOBAL_REPLICA_SCOPE
         {
-            request.match_store_labels = vec![StoreLabel {
-                key: DC_LABEL_KEY.to_owned(),
-                value: request.read_replica_scope.clone(),
-            }];
+            // tidb-one: zone, then this server's closest-read-labels
+            // (e.g. host), matched hierarchically by the replica selector.
+            request.match_store_labels =
+                tidb_config::config_tree::config::get_closest_read_match_labels(&request.read_replica_scope)
+                    .into_iter()
+                    .map(|(key, value)| StoreLabel { key, value })
+                    .collect();
         }
         if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/distsql/assertRequestBuilderReplicaOption") {
             let assert_scope = val.string();

@@ -4246,18 +4246,22 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                         return None;
                     }
                     let store_matches = stores.is_empty() || stores.contains(&store.meta.id);
-                    let label_matches = store_matches
-                        && labels.iter().all(|label| {
-                            store.meta.labels.iter().any(|current| {
-                                current.key == label.key && current.value == label.value
-                            })
-                        });
+                    // tidb-one: labels are matched hierarchically (zone, rack,
+                    // host), so a replica on this TiDB's host outranks one
+                    // that is only in its zone.
+                    let label_match_level = if !store_matches {
+                        0
+                    } else if labels.is_empty() {
+                        1
+                    } else {
+                        store_labels_match_level(&store.meta.labels, labels)
+                    };
                     Some(ReplicaCandidate {
                         peer_id: peer.id,
                         is_leader: leader_peer_id == Some(peer.id),
                         is_learner: metapb::PeerRole::try_from(peer.role)
                             .is_ok_and(|role| role == metapb::PeerRole::Learner),
-                        label_matches,
+                        label_match_level,
                         is_slow: store.health_status.is_slow(),
                         liveness: match StoreLiveness::from_encoded(
                             store.liveness.load(Ordering::Acquire),
@@ -4864,6 +4868,26 @@ fn store_labels_match(current: &[metapb::StoreLabel], requested: &[metapb::Store
     })
 }
 
+/// client-go `Store.LabelsMatchLevel` (tidb-one): how many of the leading
+/// requested labels, ordered from the coarsest topology level to the finest
+/// (e.g. zone, rack, host), the store has. Matching stops at the first label
+/// the store lacks, so a store on the same host but in another zone is not
+/// closer than one in the same zone.
+pub(crate) fn store_labels_match_level(
+    current: &[metapb::StoreLabel],
+    requested: &[metapb::StoreLabel],
+) -> u8 {
+    let level = requested
+        .iter()
+        .take_while(|wanted| {
+            current
+                .iter()
+                .any(|label| label.key == wanted.key && label.value == wanted.value)
+        })
+        .count();
+    level.min(usize::from(crate::locate::MAX_LABEL_MATCH_LEVEL)) as u8
+}
+
 fn store_labels_are_same(left: &[metapb::StoreLabel], right: &[metapb::StoreLabel]) -> bool {
     left.len() == right.len() && store_labels_match(left, right)
 }
@@ -4878,6 +4902,36 @@ fn is_grpc_unavailable(error: &Error) -> bool {
 
 #[cfg(test)]
 mod test {
+    #[test]
+    fn store_labels_match_level_is_hierarchical() {
+        use super::store_labels_match_level;
+        let label = |key: &str, value: &str| metapb::StoreLabel {
+            key: key.to_owned(),
+            value: value.to_owned(),
+        };
+        let store = [
+            label("zone", "z1"),
+            label("rack", "r1"),
+            label("host", "h1"),
+        ];
+        let wanted = [label("zone", "z1"), label("host", "h1")];
+        assert_eq!(store_labels_match_level(&store, &wanted), 2);
+        assert_eq!(store_labels_match_level(&store, &wanted[..1]), 1);
+        assert_eq!(store_labels_match_level(&store, &[]), 0);
+        // Same zone, another host.
+        let other_host = [label("zone", "z1"), label("host", "h2")];
+        assert_eq!(store_labels_match_level(&other_host, &wanted), 1);
+        // Same host value in another zone does not count: matching stops at
+        // the first label the store lacks.
+        let other_zone = [label("zone", "z2"), label("host", "h1")];
+        assert_eq!(store_labels_match_level(&other_zone, &wanted), 0);
+        // Store label order does not matter.
+        let reordered = [label("host", "h1"), label("zone", "z1")];
+        assert_eq!(store_labels_match_level(&reordered, &wanted), 2);
+        let many: Vec<_> = (0..20).map(|i| label(&format!("k{i}"), "v")).collect();
+        assert_eq!(store_labels_match_level(&many, &many), 15);
+    }
+
     use std::collections::BTreeMap;
     use std::collections::HashMap;
     use std::collections::HashSet;
@@ -7645,7 +7699,7 @@ mod test {
                     peer_id: 11,
                     is_leader: true,
                     is_learner: false,
-                    label_matches: true,
+                    label_match_level: 1,
                     is_slow: false,
                     liveness: ReplicaLiveness::Reachable,
                     attempts: 0,
@@ -7657,7 +7711,7 @@ mod test {
                     peer_id: 12,
                     is_leader: false,
                     is_learner: true,
-                    label_matches: false,
+                    label_match_level: 0,
                     is_slow: false,
                     liveness: ReplicaLiveness::Unreachable,
                     attempts: 1,

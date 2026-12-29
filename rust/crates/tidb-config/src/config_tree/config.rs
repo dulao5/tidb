@@ -248,6 +248,15 @@ pub struct Config {
     pub enable_telemetry: bool,
     #[serde(rename = "labels")]
     pub labels: std::collections::HashMap<String, String>,
+    /// tidb-one: the ordered list (coarse to fine, e.g. `["zone", "rack",
+    /// "host"]`) of label keys closest replica read (`tidb_replica_read` =
+    /// `closest-replicas` / `closest-adaptive`) and stale read match against
+    /// this server's `labels`. The replica whose store matches the most
+    /// leading labels is preferred: one on this host beats one in this zone,
+    /// which beats the leader in another zone. `zone` is always the first
+    /// level; empty (the default) means only `zone`, the upstream behavior.
+    #[serde(rename = "closest-read-labels")]
+    pub closest_read_labels: Vec<String>,
     #[serde(rename = "error-msg-extension")]
     pub error_message_extensions: Vec<ErrorMessageExtension>,
     #[serde(rename = "keyspace-observability")]
@@ -407,6 +416,7 @@ impl Default for Config {
             skip_register_to_dashboard: false,
             enable_telemetry: false,
             labels: std::collections::HashMap::new(),
+            closest_read_labels: Vec::new(),
             error_message_extensions: Vec::new(),
             keyspace_observability: KeyspaceObservability::default(),
             keyspace_observability_values: KeyspaceObservabilityValues::default(),
@@ -563,6 +573,34 @@ pub fn update_global(update: impl FnOnce(&mut Config)) {
 /// Go `GetTxnScopeFromConfig`.
 pub fn get_txn_scope_from_config() -> String {
     tikvcfg::get_txn_scope_from_config()
+}
+
+/// Go `placement.DCLabelKey`, the first closest-read level.
+const CLOSEST_READ_ZONE_LABEL_KEY: &str = "zone";
+
+/// tidb-one Go `config.GetClosestReadMatchLabels`: the `(key, value)` store
+/// labels closest replica read matches for a server in `zone` (its read
+/// replica scope). The first is always the zone; the following come from
+/// `closest-read-labels`, valued from this server's `labels`. The list stops
+/// at the first key the server has no value for, because the labels are
+/// matched as a prefix (coarse to fine).
+pub fn get_closest_read_match_labels(zone: &str) -> Vec<(String, String)> {
+    closest_read_match_labels(&get_global_config(), zone)
+}
+
+/// [`get_closest_read_match_labels`] over `config`.
+pub fn closest_read_match_labels(config: &Config, zone: &str) -> Vec<(String, String)> {
+    let mut labels = vec![(CLOSEST_READ_ZONE_LABEL_KEY.to_owned(), zone.to_owned())];
+    for key in &config.closest_read_labels {
+        if key == CLOSEST_READ_ZONE_LABEL_KEY {
+            continue;
+        }
+        match config.labels.get(key) {
+            Some(value) if !value.is_empty() => labels.push((key.clone(), value.clone())),
+            _ => break,
+        }
+    }
+    labels
 }
 
 /// Go `RestoreFunc`.
@@ -1823,6 +1861,33 @@ metric-label = "keyspace_meta_label_a"
             new_config().adjust_starter_config(true).unwrap_err(),
             "CLUSTER_CERT and CLUSTER_KEY must be set together"
         );
+    }
+
+    #[test]
+    fn closest_read_match_labels_follow_the_configured_hierarchy() {
+        let pair = |key: &str, value: &str| (key.to_owned(), value.to_owned());
+        let mut config = new_config();
+        // Unset: only the zone, the upstream behavior.
+        assert_eq!(closest_read_match_labels(&config, "z1"), vec![pair("zone", "z1")]);
+        config.labels.insert("zone".into(), "z1".into());
+        config.labels.insert("host".into(), "h1".into());
+        config.labels.insert("rack".into(), "r1".into());
+        config.closest_read_labels = vec!["zone".into(), "rack".into(), "host".into()];
+        assert_eq!(
+            closest_read_match_labels(&config, "z1"),
+            vec![pair("zone", "z1"), pair("rack", "r1"), pair("host", "h1")]
+        );
+        // `zone` is implied, and the scope wins over the server's own zone.
+        config.closest_read_labels = vec!["host".into()];
+        assert_eq!(closest_read_match_labels(&config, "z9"), vec![pair("zone", "z9"), pair("host", "h1")]);
+        // A level this server lacks ends the prefix.
+        config.closest_read_labels = vec!["zone".into(), "dc".into(), "host".into()];
+        assert_eq!(closest_read_match_labels(&config, "z1"), vec![pair("zone", "z1")]);
+        config.labels.insert("dc".into(), String::new());
+        assert_eq!(closest_read_match_labels(&config, "z1"), vec![pair("zone", "z1")]);
+
+        let parsed: Config = toml::from_str("closest-read-labels = [\"zone\", \"host\"]").unwrap();
+        assert_eq!(parsed.closest_read_labels, vec!["zone".to_owned(), "host".to_owned()]);
     }
 
     #[test]

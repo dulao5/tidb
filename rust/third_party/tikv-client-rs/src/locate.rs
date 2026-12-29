@@ -462,11 +462,22 @@ impl StoreHealthStatus {
     }
 }
 
+// The score is, MSB to LSB:
+// [1 bit: NotSlow][4 bits: LabelMatchLevel][1 bit: PreferLeader][1 bit: NormalPeer][1 bit: NotAttempted]
+//
+// LabelMatchLevel is the number of leading match labels (ordered coarse to
+// fine, e.g. zone, rack, host) the store matches. With a single label it is
+// the source's one-bit LabelMatches.
 const SCORE_NOT_ATTEMPTED: u8 = 1 << 0;
 const SCORE_NORMAL_PEER: u8 = 1 << 1;
 const SCORE_PREFER_LEADER: u8 = 1 << 2;
-const SCORE_LABEL_MATCHES: u8 = 1 << 3;
-const SCORE_NOT_SLOW: u8 = 1 << 4;
+const SCORE_LABEL_MATCH_LEVEL_SHIFT: u32 = 3;
+/// The source's one-bit LabelMatches: label match level 1.
+#[cfg(test)]
+const SCORE_LABEL_MATCHES: u8 = 1 << SCORE_LABEL_MATCH_LEVEL_SHIFT;
+const SCORE_NOT_SLOW: u8 = 1 << 7;
+/// The highest label match level the score can carry.
+pub(crate) const MAX_LABEL_MATCH_LEVEL: u8 = 0xF;
 
 /// Input snapshot for source `ReplicaSelectMixedStrategy` scoring. Store
 /// resolution supplies these facts; keeping it value-based lets selection stay
@@ -485,7 +496,9 @@ pub struct ReplicaCandidate {
     pub peer_id: u64,
     pub is_leader: bool,
     pub is_learner: bool,
-    pub label_matches: bool,
+    /// How many leading requested labels (coarse to fine) the store matches;
+    /// `1` for a match when no label was requested.
+    pub label_match_level: u8,
     pub is_slow: bool,
     pub liveness: ReplicaLiveness,
     pub attempts: u8,
@@ -940,12 +953,12 @@ impl MixedReplicaSelection {
         true
     }
 
-    /// Source five-bit score, independently of candidate eligibility.
+    /// Source score (with a multi-bit label match level), independently of
+    /// candidate eligibility.
     pub fn calculate_score(self, replica: &ReplicaCandidate) -> u8 {
         let mut score = 0;
-        if replica.label_matches {
-            score |= SCORE_LABEL_MATCHES;
-        }
+        score |=
+            replica.label_match_level.min(MAX_LABEL_MATCH_LEVEL) << SCORE_LABEL_MATCH_LEVEL_SHIFT;
         if replica.is_leader {
             if self.prefer_leader {
                 if replica.is_slow {
@@ -1321,7 +1334,7 @@ mod tests {
             peer_id: 1,
             is_leader: true,
             is_learner: false,
-            label_matches: false,
+            label_match_level: 0,
             is_slow: false,
             liveness: ReplicaLiveness::Reachable,
             attempts: 0,
@@ -1332,7 +1345,7 @@ mod tests {
         let local_follower = ReplicaCandidate {
             peer_id: 2,
             is_leader: false,
-            label_matches: true,
+            label_match_level: 1,
             ..leader
         };
         let selection = MixedReplicaSelection {
@@ -1354,6 +1367,71 @@ mod tests {
         assert_eq!(leader_only.choose(&[leader, local_follower]), Some(leader));
     }
 
+    /// tidb-one closest replica read: with zone + host match labels, a
+    /// follower on this TiDB's host outranks a follower only in its zone,
+    /// which outranks the leader in another zone. A slow replica still loses
+    /// to a healthy one whatever its label match level.
+    #[test]
+    fn hierarchical_label_match_prefers_the_same_host() {
+        let leader = ReplicaCandidate {
+            peer_id: 1,
+            is_leader: true,
+            is_learner: false,
+            label_match_level: 0,
+            is_slow: false,
+            liveness: ReplicaLiveness::Reachable,
+            attempts: 0,
+            data_is_not_ready: false,
+            reported_busy: false,
+            estimated_wait: Duration::ZERO,
+        };
+        let same_zone = ReplicaCandidate {
+            peer_id: 2,
+            is_leader: false,
+            label_match_level: 1,
+            ..leader
+        };
+        let same_host = ReplicaCandidate {
+            peer_id: 3,
+            is_leader: false,
+            label_match_level: 2,
+            ..leader
+        };
+        let selection = MixedReplicaSelection {
+            read_type: ReplicaReadType::Mixed,
+            leader_only: false,
+            prefer_leader: false,
+            labels_requested: true,
+            busy_threshold: Duration::ZERO,
+        };
+        let candidates = [leader, same_zone, same_host];
+        let (_, selected) = selection.highest_scored(&candidates);
+        assert_eq!(selected, [&same_host]);
+        assert!(selection.calculate_score(&same_host) > selection.calculate_score(&same_zone));
+        assert!(selection.calculate_score(&same_zone) > selection.calculate_score(&leader));
+
+        // A single zone label scores as the source's one-bit LabelMatches.
+        assert_eq!(
+            selection.calculate_score(&same_zone) & 0x78,
+            SCORE_LABEL_MATCHES
+        );
+        // The level saturates in its four bits.
+        let deep = ReplicaCandidate {
+            label_match_level: 200,
+            ..same_host
+        };
+        assert_eq!(selection.calculate_score(&deep) & 0x78, 0x78);
+        assert!(selection.calculate_score(&deep) & SCORE_NOT_SLOW != 0);
+
+        let slow_same_host = ReplicaCandidate {
+            is_slow: true,
+            ..same_host
+        };
+        let candidates = [same_zone, slow_same_host];
+        let (_, selected) = selection.highest_scored(&candidates);
+        assert_eq!(selected, [&same_zone]);
+    }
+
     #[test]
     #[allow(non_snake_case)]
     fn source_go_region_cache_TestFollowerReadFallback() {
@@ -1361,7 +1439,7 @@ mod tests {
             peer_id: 1,
             is_leader: true,
             is_learner: false,
-            label_matches: false,
+            label_match_level: 0,
             is_slow: false,
             liveness: ReplicaLiveness::Reachable,
             attempts: 0,
@@ -1400,7 +1478,7 @@ mod tests {
             peer_id: 1,
             is_leader: true,
             is_learner: false,
-            label_matches: false,
+            label_match_level: 0,
             is_slow: false,
             liveness: ReplicaLiveness::Reachable,
             attempts: 1,
@@ -1474,7 +1552,7 @@ mod tests {
             peer_id: 1,
             is_leader: false,
             is_learner: false,
-            label_matches: false,
+            label_match_level: 0,
             is_slow: false,
             liveness: ReplicaLiveness::Reachable,
             attempts: 0,
@@ -1504,7 +1582,7 @@ mod tests {
             peer_id: 1,
             is_leader: true,
             is_learner: false,
-            label_matches: false,
+            label_match_level: 0,
             is_slow: false,
             liveness: ReplicaLiveness::Reachable,
             attempts: 0,
@@ -1555,7 +1633,7 @@ mod tests {
             peer_id: 1,
             is_leader: true,
             is_learner: false,
-            label_matches: false,
+            label_match_level: 0,
             is_slow: true,
             liveness: ReplicaLiveness::Reachable,
             attempts: 0,
@@ -1599,7 +1677,7 @@ mod tests {
             peer_id: 1,
             is_leader: false,
             is_learner: false,
-            label_matches: true,
+            label_match_level: 1,
             is_slow: false,
             liveness: ReplicaLiveness::Unreachable,
             attempts: 0,
@@ -1610,7 +1688,7 @@ mod tests {
         let leader = ReplicaCandidate {
             peer_id: 2,
             is_leader: true,
-            label_matches: false,
+            label_match_level: 0,
             liveness: ReplicaLiveness::Reachable,
             ..down
         };
@@ -1631,7 +1709,7 @@ mod tests {
             peer_id: 1,
             is_leader: true,
             is_learner: false,
-            label_matches: false,
+            label_match_level: 0,
             is_slow: false,
             liveness: ReplicaLiveness::Unreachable,
             attempts: 0,
@@ -1642,7 +1720,7 @@ mod tests {
         let local_follower = ReplicaCandidate {
             peer_id: 2,
             is_leader: false,
-            label_matches: true,
+            label_match_level: 1,
             liveness: ReplicaLiveness::Reachable,
             ..leader
         };
@@ -1671,7 +1749,7 @@ mod tests {
             peer_id: 2,
             is_leader: false,
             is_learner: false,
-            label_matches: true,
+            label_match_level: 1,
             is_slow: false,
             liveness: ReplicaLiveness::Reachable,
             attempts: 0,
@@ -1723,7 +1801,7 @@ mod tests {
             peer_id: 1,
             is_leader: true,
             is_learner: false,
-            label_matches: false,
+            label_match_level: 0,
             is_slow: false,
             liveness: ReplicaLiveness::Reachable,
             attempts: 0,
@@ -1734,7 +1812,7 @@ mod tests {
         let matching_follower = ReplicaCandidate {
             peer_id: 2,
             is_leader: false,
-            label_matches: true,
+            label_match_level: 1,
             ..leader
         };
         let attempted_match = ReplicaCandidate {
@@ -1796,7 +1874,7 @@ mod tests {
                 peer_id: 1,
                 is_leader: true,
                 is_learner: false,
-                label_matches: false,
+                label_match_level: 0,
                 is_slow: false,
                 liveness: ReplicaLiveness::Reachable,
                 attempts: 0,
@@ -1818,7 +1896,7 @@ mod tests {
             peer_id: 2,
             is_leader: false,
             is_learner: false,
-            label_matches: false,
+            label_match_level: 0,
             is_slow: false,
             liveness: ReplicaLiveness::Reachable,
             attempts: state.attempts(2),
@@ -1879,7 +1957,7 @@ mod tests {
             peer_id: 1,
             is_leader: true,
             is_learner: false,
-            label_matches: false,
+            label_match_level: 0,
             is_slow: false,
             liveness: ReplicaLiveness::Reachable,
             attempts: 0,
@@ -1918,7 +1996,7 @@ mod tests {
             peer_id: 2,
             is_leader: false,
             is_learner: false,
-            label_matches: false,
+            label_match_level: 0,
             is_slow: false,
             liveness: ReplicaLiveness::Unknown,
             attempts: 0,
@@ -1981,7 +2059,7 @@ mod tests {
             peer_id: 1,
             is_leader: true,
             is_learner: false,
-            label_matches: false,
+            label_match_level: 0,
             is_slow: false,
             liveness: ReplicaLiveness::Reachable,
             attempts: 0,
@@ -2028,7 +2106,7 @@ mod tests {
             peer_id: 1,
             is_leader: true,
             is_learner: false,
-            label_matches: false,
+            label_match_level: 0,
             is_slow: false,
             liveness: ReplicaLiveness::Reachable,
             attempts: 0,
@@ -2070,7 +2148,7 @@ mod tests {
             peer_id: 2,
             is_leader: false,
             is_learner: false,
-            label_matches: true,
+            label_match_level: 1,
             is_slow: true,
             liveness: ReplicaLiveness::Reachable,
             attempts: 0,
@@ -2081,7 +2159,7 @@ mod tests {
         let leader = ReplicaCandidate {
             peer_id: 1,
             is_leader: true,
-            label_matches: false,
+            label_match_level: 0,
             is_slow: false,
             ..slow_follower
         };
@@ -2127,7 +2205,7 @@ mod tests {
             peer_id: 1,
             is_leader: false,
             is_learner: false,
-            label_matches: false,
+            label_match_level: 0,
             is_slow: false,
             liveness: ReplicaLiveness::Reachable,
             attempts: 0,
@@ -2165,7 +2243,7 @@ mod tests {
             peer_id: 2,
             is_leader: false,
             is_learner: false,
-            label_matches: false,
+            label_match_level: 0,
             is_slow: true,
             liveness: ReplicaLiveness::Reachable,
             attempts: 0,

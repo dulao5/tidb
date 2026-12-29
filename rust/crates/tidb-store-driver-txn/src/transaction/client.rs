@@ -96,6 +96,17 @@ fn same_arc<T: ?Sized>(applied: &Option<Arc<T>>, current: &Option<Arc<T>>) -> bo
     }
 }
 
+/// tidb-one Go `config.GetClosestReadMatchLabels`: the store labels closest
+/// replica read matches for `zone`, coarse to fine (zone, then this server's
+/// `closest-read-labels`, e.g. host), which the replica selector scores
+/// hierarchically.
+fn closest_read_store_labels(zone: &str) -> Vec<tikv_client::proto::metapb::StoreLabel> {
+    tidb_config::config_tree::config::get_closest_read_match_labels(zone)
+        .into_iter()
+        .map(|(key, value)| tikv_client::proto::metapb::StoreLabel { key, value })
+        .collect()
+}
+
 /// One point-read result. Physical diagnostics are supplied by the client engine.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SnapshotGetResult {
@@ -742,10 +753,7 @@ impl<S: PdClient> TikvTxn<S> {
         };
         transaction.set_read_replica_scope(scope);
         if options.replica_read.is_closest_read() && scope != "global" {
-            transaction.set_match_store_labels(vec![tikv_client::proto::metapb::StoreLabel {
-                key: "zone".into(),
-                value: scope.into(),
-            }]);
+            transaction.set_match_store_labels(closest_read_store_labels(scope));
         }
         transaction.set_snapshot_read_timeout(Duration::from_millis(options.read_timeout_ms));
         transaction.set_snapshot_resource_group_name(options.resource_group_name.as_deref().map(str::to_owned));
@@ -767,12 +775,7 @@ impl<S: PdClient> TikvTxn<S> {
             };
             if estimate >= *threshold {
                 ReplicaReadAdjustment::new(
-                    Some(ReplicaReadSelectorOption::MatchLabels(vec![
-                        tikv_client::proto::metapb::StoreLabel {
-                            key: "zone".into(),
-                            value: zone.clone(),
-                        },
-                    ])),
+                    Some(ReplicaReadSelectorOption::MatchLabels(closest_read_store_labels(zone))),
                     ReplicaReadType::Mixed,
                 )
             } else {

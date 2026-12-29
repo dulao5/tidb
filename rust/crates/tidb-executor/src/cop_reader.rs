@@ -449,10 +449,12 @@ fn closest_read_adjuster(
                 per_task as i64
             };
             if estimate >= threshold {
-                request.match_store_labels.push(tidb_kv::StoreLabel {
-                    key: "zone".to_owned(),
-                    value: zone.clone(),
-                });
+                // tidb-one: zone, then closest-read-labels (e.g. host).
+                request.match_store_labels.extend(
+                    tidb_config::config_tree::config::get_closest_read_match_labels(&zone)
+                        .into_iter()
+                        .map(|(key, value)| tidb_kv::StoreLabel { key, value }),
+                );
                 true
             } else {
                 request.replica_read = tidb_kv::ReplicaReadType::Leader;

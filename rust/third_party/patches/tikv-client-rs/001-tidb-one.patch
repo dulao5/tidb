@@ -373,6 +373,351 @@ index 0000000000..ba923bf5c9
 +        .as_deref()
 +        .is_some_and(|reg| reg.backend().is_ready())
 +}
+diff --git a/src/locate.rs b/src/locate.rs
+index 15491fc688..8c6bcb290d 100644
+--- a/src/locate.rs
++++ b/src/locate.rs
+@@ -462,11 +462,22 @@ impl StoreHealthStatus {
+     }
+ }
+
++// The score is, MSB to LSB:
++// [1 bit: NotSlow][4 bits: LabelMatchLevel][1 bit: PreferLeader][1 bit: NormalPeer][1 bit: NotAttempted]
++//
++// LabelMatchLevel is the number of leading match labels (ordered coarse to
++// fine, e.g. zone, rack, host) the store matches. With a single label it is
++// the source's one-bit LabelMatches.
+ const SCORE_NOT_ATTEMPTED: u8 = 1 << 0;
+ const SCORE_NORMAL_PEER: u8 = 1 << 1;
+ const SCORE_PREFER_LEADER: u8 = 1 << 2;
+-const SCORE_LABEL_MATCHES: u8 = 1 << 3;
+-const SCORE_NOT_SLOW: u8 = 1 << 4;
++const SCORE_LABEL_MATCH_LEVEL_SHIFT: u32 = 3;
++/// The source's one-bit LabelMatches: label match level 1.
++#[cfg(test)]
++const SCORE_LABEL_MATCHES: u8 = 1 << SCORE_LABEL_MATCH_LEVEL_SHIFT;
++const SCORE_NOT_SLOW: u8 = 1 << 7;
++/// The highest label match level the score can carry.
++pub(crate) const MAX_LABEL_MATCH_LEVEL: u8 = 0xF;
+
+ /// Input snapshot for source `ReplicaSelectMixedStrategy` scoring. Store
+ /// resolution supplies these facts; keeping it value-based lets selection stay
+@@ -485,7 +496,9 @@ pub struct ReplicaCandidate {
+     pub peer_id: u64,
+     pub is_leader: bool,
+     pub is_learner: bool,
+-    pub label_matches: bool,
++    /// How many leading requested labels (coarse to fine) the store matches;
++    /// `1` for a match when no label was requested.
++    pub label_match_level: u8,
+     pub is_slow: bool,
+     pub liveness: ReplicaLiveness,
+     pub attempts: u8,
+@@ -940,12 +953,12 @@ impl MixedReplicaSelection {
+         true
+     }
+
+-    /// Source five-bit score, independently of candidate eligibility.
++    /// Source score (with a multi-bit label match level), independently of
++    /// candidate eligibility.
+     pub fn calculate_score(self, replica: &ReplicaCandidate) -> u8 {
+         let mut score = 0;
+-        if replica.label_matches {
+-            score |= SCORE_LABEL_MATCHES;
+-        }
++        score |=
++            replica.label_match_level.min(MAX_LABEL_MATCH_LEVEL) << SCORE_LABEL_MATCH_LEVEL_SHIFT;
+         if replica.is_leader {
+             if self.prefer_leader {
+                 if replica.is_slow {
+@@ -1321,7 +1334,7 @@ mod tests {
+             peer_id: 1,
+             is_leader: true,
+             is_learner: false,
+-            label_matches: false,
++            label_match_level: 0,
+             is_slow: false,
+             liveness: ReplicaLiveness::Reachable,
+             attempts: 0,
+@@ -1332,7 +1345,7 @@ mod tests {
+         let local_follower = ReplicaCandidate {
+             peer_id: 2,
+             is_leader: false,
+-            label_matches: true,
++            label_match_level: 1,
+             ..leader
+         };
+         let selection = MixedReplicaSelection {
+@@ -1354,6 +1367,71 @@ mod tests {
+         assert_eq!(leader_only.choose(&[leader, local_follower]), Some(leader));
+     }
+
++    /// tidb-one closest replica read: with zone + host match labels, a
++    /// follower on this TiDB's host outranks a follower only in its zone,
++    /// which outranks the leader in another zone. A slow replica still loses
++    /// to a healthy one whatever its label match level.
++    #[test]
++    fn hierarchical_label_match_prefers_the_same_host() {
++        let leader = ReplicaCandidate {
++            peer_id: 1,
++            is_leader: true,
++            is_learner: false,
++            label_match_level: 0,
++            is_slow: false,
++            liveness: ReplicaLiveness::Reachable,
++            attempts: 0,
++            data_is_not_ready: false,
++            reported_busy: false,
++            estimated_wait: Duration::ZERO,
++        };
++        let same_zone = ReplicaCandidate {
++            peer_id: 2,
++            is_leader: false,
++            label_match_level: 1,
++            ..leader
++        };
++        let same_host = ReplicaCandidate {
++            peer_id: 3,
++            is_leader: false,
++            label_match_level: 2,
++            ..leader
++        };
++        let selection = MixedReplicaSelection {
++            read_type: ReplicaReadType::Mixed,
++            leader_only: false,
++            prefer_leader: false,
++            labels_requested: true,
++            busy_threshold: Duration::ZERO,
++        };
++        let candidates = [leader, same_zone, same_host];
++        let (_, selected) = selection.highest_scored(&candidates);
++        assert_eq!(selected, [&same_host]);
++        assert!(selection.calculate_score(&same_host) > selection.calculate_score(&same_zone));
++        assert!(selection.calculate_score(&same_zone) > selection.calculate_score(&leader));
++
++        // A single zone label scores as the source's one-bit LabelMatches.
++        assert_eq!(
++            selection.calculate_score(&same_zone) & 0x78,
++            SCORE_LABEL_MATCHES
++        );
++        // The level saturates in its four bits.
++        let deep = ReplicaCandidate {
++            label_match_level: 200,
++            ..same_host
++        };
++        assert_eq!(selection.calculate_score(&deep) & 0x78, 0x78);
++        assert!(selection.calculate_score(&deep) & SCORE_NOT_SLOW != 0);
++
++        let slow_same_host = ReplicaCandidate {
++            is_slow: true,
++            ..same_host
++        };
++        let candidates = [same_zone, slow_same_host];
++        let (_, selected) = selection.highest_scored(&candidates);
++        assert_eq!(selected, [&same_zone]);
++    }
++
+     #[test]
+     #[allow(non_snake_case)]
+     fn source_go_region_cache_TestFollowerReadFallback() {
+@@ -1361,7 +1439,7 @@ mod tests {
+             peer_id: 1,
+             is_leader: true,
+             is_learner: false,
+-            label_matches: false,
++            label_match_level: 0,
+             is_slow: false,
+             liveness: ReplicaLiveness::Reachable,
+             attempts: 0,
+@@ -1400,7 +1478,7 @@ mod tests {
+             peer_id: 1,
+             is_leader: true,
+             is_learner: false,
+-            label_matches: false,
++            label_match_level: 0,
+             is_slow: false,
+             liveness: ReplicaLiveness::Reachable,
+             attempts: 1,
+@@ -1474,7 +1552,7 @@ mod tests {
+             peer_id: 1,
+             is_leader: false,
+             is_learner: false,
+-            label_matches: false,
++            label_match_level: 0,
+             is_slow: false,
+             liveness: ReplicaLiveness::Reachable,
+             attempts: 0,
+@@ -1504,7 +1582,7 @@ mod tests {
+             peer_id: 1,
+             is_leader: true,
+             is_learner: false,
+-            label_matches: false,
++            label_match_level: 0,
+             is_slow: false,
+             liveness: ReplicaLiveness::Reachable,
+             attempts: 0,
+@@ -1555,7 +1633,7 @@ mod tests {
+             peer_id: 1,
+             is_leader: true,
+             is_learner: false,
+-            label_matches: false,
++            label_match_level: 0,
+             is_slow: true,
+             liveness: ReplicaLiveness::Reachable,
+             attempts: 0,
+@@ -1599,7 +1677,7 @@ mod tests {
+             peer_id: 1,
+             is_leader: false,
+             is_learner: false,
+-            label_matches: true,
++            label_match_level: 1,
+             is_slow: false,
+             liveness: ReplicaLiveness::Unreachable,
+             attempts: 0,
+@@ -1610,7 +1688,7 @@ mod tests {
+         let leader = ReplicaCandidate {
+             peer_id: 2,
+             is_leader: true,
+-            label_matches: false,
++            label_match_level: 0,
+             liveness: ReplicaLiveness::Reachable,
+             ..down
+         };
+@@ -1631,7 +1709,7 @@ mod tests {
+             peer_id: 1,
+             is_leader: true,
+             is_learner: false,
+-            label_matches: false,
++            label_match_level: 0,
+             is_slow: false,
+             liveness: ReplicaLiveness::Unreachable,
+             attempts: 0,
+@@ -1642,7 +1720,7 @@ mod tests {
+         let local_follower = ReplicaCandidate {
+             peer_id: 2,
+             is_leader: false,
+-            label_matches: true,
++            label_match_level: 1,
+             liveness: ReplicaLiveness::Reachable,
+             ..leader
+         };
+@@ -1671,7 +1749,7 @@ mod tests {
+             peer_id: 2,
+             is_leader: false,
+             is_learner: false,
+-            label_matches: true,
++            label_match_level: 1,
+             is_slow: false,
+             liveness: ReplicaLiveness::Reachable,
+             attempts: 0,
+@@ -1723,7 +1801,7 @@ mod tests {
+             peer_id: 1,
+             is_leader: true,
+             is_learner: false,
+-            label_matches: false,
++            label_match_level: 0,
+             is_slow: false,
+             liveness: ReplicaLiveness::Reachable,
+             attempts: 0,
+@@ -1734,7 +1812,7 @@ mod tests {
+         let matching_follower = ReplicaCandidate {
+             peer_id: 2,
+             is_leader: false,
+-            label_matches: true,
++            label_match_level: 1,
+             ..leader
+         };
+         let attempted_match = ReplicaCandidate {
+@@ -1796,7 +1874,7 @@ mod tests {
+                 peer_id: 1,
+                 is_leader: true,
+                 is_learner: false,
+-                label_matches: false,
++                label_match_level: 0,
+                 is_slow: false,
+                 liveness: ReplicaLiveness::Reachable,
+                 attempts: 0,
+@@ -1818,7 +1896,7 @@ mod tests {
+             peer_id: 2,
+             is_leader: false,
+             is_learner: false,
+-            label_matches: false,
++            label_match_level: 0,
+             is_slow: false,
+             liveness: ReplicaLiveness::Reachable,
+             attempts: state.attempts(2),
+@@ -1879,7 +1957,7 @@ mod tests {
+             peer_id: 1,
+             is_leader: true,
+             is_learner: false,
+-            label_matches: false,
++            label_match_level: 0,
+             is_slow: false,
+             liveness: ReplicaLiveness::Reachable,
+             attempts: 0,
+@@ -1918,7 +1996,7 @@ mod tests {
+             peer_id: 2,
+             is_leader: false,
+             is_learner: false,
+-            label_matches: false,
++            label_match_level: 0,
+             is_slow: false,
+             liveness: ReplicaLiveness::Unknown,
+             attempts: 0,
+@@ -1981,7 +2059,7 @@ mod tests {
+             peer_id: 1,
+             is_leader: true,
+             is_learner: false,
+-            label_matches: false,
++            label_match_level: 0,
+             is_slow: false,
+             liveness: ReplicaLiveness::Reachable,
+             attempts: 0,
+@@ -2028,7 +2106,7 @@ mod tests {
+             peer_id: 1,
+             is_leader: true,
+             is_learner: false,
+-            label_matches: false,
++            label_match_level: 0,
+             is_slow: false,
+             liveness: ReplicaLiveness::Reachable,
+             attempts: 0,
+@@ -2070,7 +2148,7 @@ mod tests {
+             peer_id: 2,
+             is_leader: false,
+             is_learner: false,
+-            label_matches: true,
++            label_match_level: 1,
+             is_slow: true,
+             liveness: ReplicaLiveness::Reachable,
+             attempts: 0,
+@@ -2081,7 +2159,7 @@ mod tests {
+         let leader = ReplicaCandidate {
+             peer_id: 1,
+             is_leader: true,
+-            label_matches: false,
++            label_match_level: 0,
+             is_slow: false,
+             ..slow_follower
+         };
+@@ -2127,7 +2205,7 @@ mod tests {
+             peer_id: 1,
+             is_leader: false,
+             is_learner: false,
+-            label_matches: false,
++            label_match_level: 0,
+             is_slow: false,
+             liveness: ReplicaLiveness::Reachable,
+             attempts: 0,
+@@ -2165,7 +2243,7 @@ mod tests {
+             peer_id: 2,
+             is_leader: false,
+             is_learner: false,
+-            label_matches: false,
++            label_match_level: 0,
+             is_slow: true,
+             liveness: ReplicaLiveness::Reachable,
+             attempts: 0,
 diff --git a/src/metrics.rs b/src/metrics.rs
 index 8a11a9658d..65e5507b06 100644
 --- a/src/metrics.rs
@@ -461,7 +806,7 @@ index 35be48e223..cb5d05ec00 100644
 
  /// Go `AffinityGroupState`: the runtime state of an affinity group. Go embeds
 diff --git a/src/region_cache.rs b/src/region_cache.rs
-index 00e32e5765..2d17021f86 100644
+index 00e32e5765..235bc025d3 100644
 --- a/src/region_cache.rs
 +++ b/src/region_cache.rs
 @@ -1888,6 +1888,89 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
@@ -554,6 +899,118 @@ index 00e32e5765..2d17021f86 100644
      pub async fn get_region_by_key(&self, key: &Key) -> Result<RegionWithLeader> {
          self.get_region_by_key_inner(key, None).await
      }
+@@ -4163,18 +4246,22 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
+                         return None;
+                     }
+                     let store_matches = stores.is_empty() || stores.contains(&store.meta.id);
+-                    let label_matches = store_matches
+-                        && labels.iter().all(|label| {
+-                            store.meta.labels.iter().any(|current| {
+-                                current.key == label.key && current.value == label.value
+-                            })
+-                        });
++                    // tidb-one: labels are matched hierarchically (zone, rack,
++                    // host), so a replica on this TiDB's host outranks one
++                    // that is only in its zone.
++                    let label_match_level = if !store_matches {
++                        0
++                    } else if labels.is_empty() {
++                        1
++                    } else {
++                        store_labels_match_level(&store.meta.labels, labels)
++                    };
+                     Some(ReplicaCandidate {
+                         peer_id: peer.id,
+                         is_leader: leader_peer_id == Some(peer.id),
+                         is_learner: metapb::PeerRole::try_from(peer.role)
+                             .is_ok_and(|role| role == metapb::PeerRole::Learner),
+-                        label_matches,
++                        label_match_level,
+                         is_slow: store.health_status.is_slow(),
+                         liveness: match StoreLiveness::from_encoded(
+                             store.liveness.load(Ordering::Acquire),
+@@ -4781,6 +4868,26 @@ fn store_labels_match(current: &[metapb::StoreLabel], requested: &[metapb::Store
+     })
+ }
+
++/// client-go `Store.LabelsMatchLevel` (tidb-one): how many of the leading
++/// requested labels, ordered from the coarsest topology level to the finest
++/// (e.g. zone, rack, host), the store has. Matching stops at the first label
++/// the store lacks, so a store on the same host but in another zone is not
++/// closer than one in the same zone.
++pub(crate) fn store_labels_match_level(
++    current: &[metapb::StoreLabel],
++    requested: &[metapb::StoreLabel],
++) -> u8 {
++    let level = requested
++        .iter()
++        .take_while(|wanted| {
++            current
++                .iter()
++                .any(|label| label.key == wanted.key && label.value == wanted.value)
++        })
++        .count();
++    level.min(usize::from(crate::locate::MAX_LABEL_MATCH_LEVEL)) as u8
++}
++
+ fn store_labels_are_same(left: &[metapb::StoreLabel], right: &[metapb::StoreLabel]) -> bool {
+     left.len() == right.len() && store_labels_match(left, right)
+ }
+@@ -4795,6 +4902,36 @@ fn is_grpc_unavailable(error: &Error) -> bool {
+
+ #[cfg(test)]
+ mod test {
++    #[test]
++    fn store_labels_match_level_is_hierarchical() {
++        use super::store_labels_match_level;
++        let label = |key: &str, value: &str| metapb::StoreLabel {
++            key: key.to_owned(),
++            value: value.to_owned(),
++        };
++        let store = [
++            label("zone", "z1"),
++            label("rack", "r1"),
++            label("host", "h1"),
++        ];
++        let wanted = [label("zone", "z1"), label("host", "h1")];
++        assert_eq!(store_labels_match_level(&store, &wanted), 2);
++        assert_eq!(store_labels_match_level(&store, &wanted[..1]), 1);
++        assert_eq!(store_labels_match_level(&store, &[]), 0);
++        // Same zone, another host.
++        let other_host = [label("zone", "z1"), label("host", "h2")];
++        assert_eq!(store_labels_match_level(&other_host, &wanted), 1);
++        // Same host value in another zone does not count: matching stops at
++        // the first label the store lacks.
++        let other_zone = [label("zone", "z2"), label("host", "h1")];
++        assert_eq!(store_labels_match_level(&other_zone, &wanted), 0);
++        // Store label order does not matter.
++        let reordered = [label("host", "h1"), label("zone", "z1")];
++        assert_eq!(store_labels_match_level(&reordered, &wanted), 2);
++        let many: Vec<_> = (0..20).map(|i| label(&format!("k{i}"), "v")).collect();
++        assert_eq!(store_labels_match_level(&many, &many), 15);
++    }
++
+     use std::collections::BTreeMap;
+     use std::collections::HashMap;
+     use std::collections::HashSet;
+@@ -7562,7 +7699,7 @@ mod test {
+                     peer_id: 11,
+                     is_leader: true,
+                     is_learner: false,
+-                    label_matches: true,
++                    label_match_level: 1,
+                     is_slow: false,
+                     liveness: ReplicaLiveness::Reachable,
+                     attempts: 0,
+@@ -7574,7 +7711,7 @@ mod test {
+                     peer_id: 12,
+                     is_leader: false,
+                     is_learner: true,
+-                    label_matches: false,
++                    label_match_level: 0,
+                     is_slow: false,
+                     liveness: ReplicaLiveness::Unreachable,
+                     attempts: 1,
 diff --git a/src/retry.rs b/src/retry.rs
 index 1763c93a02..077da56773 100644
 --- a/src/retry.rs
