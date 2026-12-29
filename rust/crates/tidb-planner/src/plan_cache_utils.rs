@@ -215,6 +215,11 @@ pub struct PreparedPlanCacheEnvironment {
     /// `tidb_opt_objective = 'determinate'`, read only by the statistics
     /// version hash.
     stats_hash_objective: StatsHashObjective,
+    /// The statement is a stale read (Go `TxnCtx.IsStaleness`): planning
+    /// reads it (`checkIndexLookUpPushDownSupported`), so a stale read and
+    /// a current read never share an entry. The read ts itself is never part
+    /// of a plan: each execution reads at its own.
+    stale_read: bool,
 }
 
 /// Go's `NewPlanCacheKey` reads `tidb_opt_objective` only inside
@@ -272,6 +277,7 @@ impl PreparedPlanCacheEnvironment {
             enable_param_limit,
             enable_subquery,
             stats_hash_objective,
+            stale_read,
         } = self;
         let mut h = std::collections::hash_map::DefaultHasher::new();
         sql_mode.hash(&mut h);
@@ -303,6 +309,7 @@ impl PreparedPlanCacheEnvironment {
         enable_param_limit.hash(&mut h);
         enable_subquery.hash(&mut h);
         stats_hash_objective.hash(&mut h);
+        stale_read.hash(&mut h);
         h.finish() | 1
     }
 
@@ -366,6 +373,7 @@ impl PartialEq for PreparedPlanCacheEnvironment {
             enable_param_limit,
             enable_subquery,
             stats_hash_objective,
+            stale_read,
         } = self;
         *sql_mode == other.sql_mode
             && *user_identity == other.user_identity
@@ -396,6 +404,7 @@ impl PartialEq for PreparedPlanCacheEnvironment {
             && *enable_param_limit == other.enable_param_limit
             && *enable_subquery == other.enable_subquery
             && *stats_hash_objective == other.stats_hash_objective
+            && *stale_read == other.stale_read
     }
 }
 
@@ -476,7 +485,16 @@ impl PreparedPlanCacheEnvironment {
             enable_param_limit: true,
             enable_subquery: true,
             stats_hash_objective: StatsHashObjective::default(),
+            stale_read: false,
         }
+    }
+
+    /// Keys the entry by whether the statement is a stale read.
+    #[must_use]
+    pub const fn with_stale_read(mut self, stale_read: bool) -> Self {
+        self.stale_read = stale_read;
+        self.cached_hash = CachedEnvHash::empty();
+        self
     }
 
     /// Go NewPlanCacheKey includes InRestrictedSQL, RestrictedReadOnly, and
@@ -1210,6 +1228,7 @@ pub struct PreparedPlanCacheEnvironmentCache {
     super_read_only: bool,
     pessimistic_transaction: bool,
     autocommit: bool,
+    stale_read: bool,
     environment: Option<std::sync::Arc<PreparedPlanCacheEnvironment>>,
 }
 
@@ -1225,6 +1244,13 @@ pub trait PlanCacheSessionContext {
     fn txn_dirty_table_ids(&self) -> tidb_kv::staged_writes::DirtyTableIds;
     /// The effective historical read timestamp, if any.
     fn effective_read_ts(&self) -> Option<u64>;
+    /// Whether the statement is a stale read (Go `TxnCtx.IsStaleness`:
+    /// `tidb_read_staleness`, `AS OF TIMESTAMP`, a stale transaction), not a
+    /// `tidb_snapshot` read. Go plans a stale read through the plan cache
+    /// like any other read, against the schema of its read ts.
+    fn stale_read_statement(&self) -> bool {
+        false
+    }
     /// Go `EnableExternalTSRead`.
     fn enable_external_ts_read(&self) -> bool;
     /// The generation of the published expression-pushdown blacklist.
@@ -1277,7 +1303,12 @@ pub fn plan_cache_dirty_tables<S: PlanCacheSessionContext + ?Sized>(session: &S)
 pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
     session: &S,
 ) -> Option<std::sync::Arc<PreparedPlanCacheEnvironment>> {
-    if session.effective_read_ts().is_some()
+    // Go `GetPlanFromPlanCache` serves a stale read from the cache: the
+    // plan holds no read ts (each execution reads at its own) and the key
+    // holds the schema version of the read ts' schema. A `tidb_snapshot`,
+    // `@@tx_read_ts` or external-ts read keeps planning every statement.
+    let stale_read = session.stale_read_statement();
+    if (session.effective_read_ts().is_some() && !stale_read)
         || session.get_session_vars().txn_read_ts() != 0
         || session.enable_external_ts_read()
     {
@@ -1300,6 +1331,7 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
             && cached.super_read_only == super_read_only
             && cached.autocommit == autocommit
             && cached.pessimistic_transaction == pessimistic_transaction
+            && cached.stale_read == stale_read
         {
             return cached.environment.clone();
         }
@@ -1310,8 +1342,9 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
         .system_value(tidb_vardef::tidb_vars::TIDB_READ_STALENESS);
     let environment = (sql_select_limit.as_deref() == Ok("18446744073709551615")
         && session.get_session_vars().snapshot_ts() == 0
-        && !read_staleness
-            .is_ok_and(|value| value.trim().parse::<i64>().is_ok_and(|value| value != 0)))
+        && (stale_read
+            || !read_staleness
+                .is_ok_and(|value| value.trim().parse::<i64>().is_ok_and(|value| value != 0))))
     .then(|| {
         std::sync::Arc::new(
             PreparedPlanCacheEnvironment::new(
@@ -1337,6 +1370,7 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
                 session.get_session_vars().isolation_level_for_new_txn(in_transaction) == "REPEATABLE-READ",
             )
             .with_shared_lock_promotion(session.get_session_vars().shared_lock_promotion())
+            .with_stale_read(stale_read)
             .with_foreign_key_checks(session.fk_checks_enabled())
             .with_enable_alternative_logical_plans(session.get_session_vars().enable_alternative_logical_plans())
             .with_session_state(
@@ -1411,6 +1445,7 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
         super_read_only,
         pessimistic_transaction,
         autocommit,
+        stale_read,
         environment: environment.clone(),
     });
     environment

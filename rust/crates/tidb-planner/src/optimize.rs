@@ -1320,6 +1320,9 @@ pub enum PlanCacheCatalog<'a> {
     Session(tidb_goruntime::sync::MutexGuard<'a, tidb_infoschema::SessionExtendedInfoSchema>),
     /// The catalog with the session's local temporary tables.
     Extended(Box<tidb_infoschema::SessionExtendedInfoSchema>),
+    /// A catalog the session holds unlocked: a stale read's schema at its
+    /// read ts.
+    Borrowed(&'a tidb_infoschema::SessionExtendedInfoSchema),
 }
 
 impl std::ops::Deref for PlanCacheCatalog<'_> {
@@ -1329,6 +1332,7 @@ impl std::ops::Deref for PlanCacheCatalog<'_> {
         match self {
             Self::Session(catalog) => catalog,
             Self::Extended(catalog) => catalog,
+            Self::Borrowed(catalog) => catalog,
         }
     }
 }

@@ -894,6 +894,20 @@ impl Session {
         self.txn_ctx.as_ref().is_some_and(|txn| txn.is_staleness)
     }
 
+    /// The schema a stale read (Go `TxnCtx.IsStaleness`, not a
+    /// `tidb_snapshot` read) plans and runs against: the schema of its read
+    /// ts, which [`Self::with_catalog_scope`] runs the statement over.
+    pub(crate) fn staleness_read_catalog(&self) -> Option<&SessionExtendedInfoSchema> {
+        if self.statement_snapshot.is_some() {
+            return None;
+        }
+        self.txn_ctx
+            .as_ref()
+            .filter(|txn| txn.is_staleness)
+            .and_then(|txn| txn.stale.as_ref())
+            .map(|(_, read)| &read.catalog)
+    }
+
     /// The timestamp a historical read (`tidb_snapshot` or a stale read) reads at.
     pub fn historical_read_ts(&self) -> Option<u64> {
         self.statement_snapshot

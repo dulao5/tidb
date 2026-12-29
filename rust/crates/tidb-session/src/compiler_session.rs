@@ -196,6 +196,9 @@ impl tidb_planner::plan_cache_utils::PlanCacheSessionContext for Session {
     fn effective_read_ts(&self) -> Option<u64> {
         tidb_executor::compiler::CompilerSession::historical_read_ts(self)
     }
+    fn stale_read_statement(&self) -> bool {
+        self.staleness_read_catalog().is_some()
+    }
     fn enable_external_ts_read(&self) -> bool {
         tidb_executor::compiler::CompilerSession::external_timestamp_read_enabled(self)
     }
@@ -260,6 +263,15 @@ impl tidb_planner::optimize::PlanCacheContext for Session {
 
     fn plan_cache_catalog(&self) -> Result<tidb_planner::optimize::PlanCacheCatalog<'_>, DriverError> {
         use tidb_planner::optimize::PlanCacheCatalog;
+        // Go plans a stale read against the schema of its read ts (the
+        // staleness txn provider's infoschema), so its cache entry is keyed
+        // by that schema's version, the one the execution checks.
+        if let Some(catalog) = self.staleness_read_catalog() {
+            return Ok(match self.with_local_temporary_tables(catalog) {
+                Some(extended) => PlanCacheCatalog::Extended(Box::new(extended)),
+                None => PlanCacheCatalog::Borrowed(catalog),
+            });
+        }
         let catalog = Session::lock_catalog(self)?;
         Ok(match self.with_local_temporary_tables(&catalog) {
             Some(extended) => PlanCacheCatalog::Extended(Box::new(extended)),

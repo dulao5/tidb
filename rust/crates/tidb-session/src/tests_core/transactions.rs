@@ -1327,3 +1327,116 @@ fn one_stale_read_tables_reads_an_all_listed_select_stale_without_a_tso() {
     );
     assert!(reads.lock().unwrap().is_empty(), "no other statement read stale as a whole");
 }
+
+/// A session whose stale reads open at the ts they ask for (recorded) and
+/// plan against `historical`, the schema the provider serves for any ts.
+fn stale_plan_cache_session() -> (Session, Arc<Mutex<Vec<u64>>>) {
+    let mut session = Session::new();
+    session.run("CREATE TABLE spc_t (id INT PRIMARY KEY, v INT, KEY kv (v))").unwrap();
+    session.run("CREATE TABLE spc_other (id INT PRIMARY KEY)").unwrap();
+    session.run("INSERT INTO spc_t VALUES (1, 10), (2, 20), (3, 30)").unwrap();
+    let historical = session.shared_catalog().lock().unwrap().clone();
+    let store = session.transaction_store().expect("a node session has a store");
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&reads);
+    session.set_historical_read_provider(Arc::new(move |ts, _, schema| {
+        seen.lock().unwrap().push(ts);
+        Ok(HistoricalRead {
+            catalog: schema.cloned().unwrap_or_else(|| historical.clone()),
+            store: store.clone_box(),
+            timestamp_hold: Arc::new(tidb_kv::ACTIVE_START_TS.hold(ts)),
+        })
+    }));
+    session.run("SET tidb_enable_non_prepared_plan_cache = 1").unwrap();
+    // A DDL after the provider's schema was taken: the latest schema moves
+    // on, the stale reads' schema (that of their read ts) does not. Their
+    // plans are keyed by, and checked against, the stale schema's version.
+    session.run("ALTER TABLE spc_other ADD COLUMN c INT").unwrap();
+    (session, reads)
+}
+
+fn last_plan_from_cache(session: &mut Session) -> String {
+    crate::tests_support::scalar_text(session, "SELECT @@last_plan_from_cache").unwrap_or_default()
+}
+
+/// Go serves a stale read's statement from the non-prepared plan cache
+/// (`GetPlanFromPlanCache` has no staleness gate): the plan holds no read ts
+/// and the key holds the version of the read ts' schema. Each execution
+/// still opens its own stale read at its own ts.
+#[test]
+fn read_staleness_statements_hit_the_non_prepared_plan_cache_and_read_at_their_own_ts() {
+    let (mut session, reads) = stale_plan_cache_session();
+    session.run("SET tidb_read_staleness = -5").unwrap();
+    let before_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let rows = |session: &mut Session, sql: &str| crate::tests_support::row_text(session.run(sql));
+    assert_eq!(rows(&mut session, "SELECT v FROM spc_t WHERE id = 1"), [["10"]]);
+    assert_eq!(last_plan_from_cache(&mut session), "0", "the first statement plans");
+    for (id, v) in [(2, "20"), (3, "30"), (1, "10")] {
+        assert_eq!(rows(&mut session, &format!("SELECT v FROM spc_t WHERE id = {id}")), [[v]]);
+        assert_eq!(last_plan_from_cache(&mut session), "1", "id = {id}");
+    }
+    // A non-point read too.
+    assert_eq!(rows(&mut session, "SELECT id FROM spc_t WHERE v > 15 ORDER BY id"), [["2"], ["3"]]);
+    assert_eq!(rows(&mut session, "SELECT id FROM spc_t WHERE v > 25 ORDER BY id"), [["3"]]);
+    assert_eq!(last_plan_from_cache(&mut session), "1");
+    let after_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let reads = reads.lock().unwrap().clone();
+    // `SELECT @@last_plan_from_cache` reads no table, so only the six
+    // statements over spc_t read stale, each at now - 5s of its own.
+    assert_eq!(reads.len(), 6, "{reads:?}");
+    for ts in reads {
+        let physical = tikv_client::oracle::extract_physical(ts);
+        assert!(
+            (before_ms - 5_000..=after_ms - 5_000).contains(&physical),
+            "{physical} not in [{}, {}]",
+            before_ms - 5_000,
+            after_ms - 5_000
+        );
+    }
+    // Back to current reads: a stale entry is not a current read's.
+    session.run("SET tidb_read_staleness = 0").unwrap();
+    assert_eq!(rows(&mut session, "SELECT v FROM spc_t WHERE id = 2"), [["20"]]);
+    assert_eq!(last_plan_from_cache(&mut session), "0", "stale and current reads keep apart");
+    assert_eq!(rows(&mut session, "SELECT v FROM spc_t WHERE id = 3"), [["30"]]);
+    assert_eq!(last_plan_from_cache(&mut session), "1");
+}
+
+/// The same for a `tidb_one_stale_read_tables` whole-statement stale read:
+/// every execution reads at the ts computed for it, never a cached one.
+#[test]
+fn one_stale_read_tables_statements_hit_the_non_prepared_plan_cache_and_read_at_their_own_ts() {
+    let (mut session, reads) = stale_plan_cache_session();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    // The oracle's estimate of now moves by 1ms per statement.
+    let tick = Arc::new(std::sync::atomic::AtomicI64::new(0));
+    let clock = Arc::clone(&tick);
+    session.set_stale_timestamp_provider(Arc::new(move || {
+        let step = clock.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(tikv_client::oracle::compose_ts(now_ms + step, 0))
+    }));
+    session
+        .run("SET tidb_one_stale_read_tables = 'spc_t', tidb_one_stale_read_ms = 1500")
+        .unwrap();
+    let rows = |session: &mut Session, sql: &str| crate::tests_support::row_text(session.run(sql));
+    assert_eq!(rows(&mut session, "SELECT v FROM spc_t WHERE id = 1"), [["10"]]);
+    assert_eq!(last_plan_from_cache(&mut session), "0");
+    for (id, v) in [(2, "20"), (3, "30")] {
+        assert_eq!(rows(&mut session, &format!("SELECT v FROM spc_t WHERE id = {id}")), [[v]]);
+        assert_eq!(last_plan_from_cache(&mut session), "1", "id = {id}");
+    }
+    assert_eq!(rows(&mut session, "SELECT id FROM spc_t WHERE v IN (10, 30) ORDER BY id"), [["1"], ["3"]]);
+    assert_eq!(rows(&mut session, "SELECT id FROM spc_t WHERE v IN (20, 30) ORDER BY id"), [["2"], ["3"]]);
+    assert_eq!(last_plan_from_cache(&mut session), "1");
+    let expected: Vec<u64> =
+        (0..5).map(|step| tikv_client::oracle::compose_ts(now_ms + step - 1_500, 0)).collect();
+    assert_eq!(*reads.lock().unwrap(), expected, "each execution reads at its own stale ts");
+}
