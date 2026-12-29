@@ -69,6 +69,13 @@ pub struct LocalDirectGetReq<'a> {
     pub resolved_locks: &'a [u64],
     pub request_source: &'a str,
     pub resource_group_name: &'a str,
+    /// tidb-one: sets `kvrpcpb.Context.stale_read`; the read ts is `version`
+    /// and `region` names the local replica, which may be a follower. A
+    /// backend serves it only when the replica's safe-ts covers `version`
+    /// and must otherwise return [`LocalCallOutcome::Fallback`], so the
+    /// regular path replies `DataIsNotReady` and retries the leader. A
+    /// backend that cannot serve stale reads must fall back when it is set.
+    pub stale_read: bool,
 }
 
 /// Flat zero-protobuf response from direct local point `Get`.
@@ -151,6 +158,17 @@ pub trait LocalBackend: Send + Sync + 'static {
     /// Only opt in if the backend can determine that attribution is
     /// disabled and independently checks storage metering on dispatch.
     fn may_omit_dynamic_resource_tag(&self) -> bool {
+        false
+    }
+
+    /// tidb-one: whether [`Self::try_direct_get_fast`] serves requests with
+    /// [`LocalDirectGetReq::stale_read`] set (on a follower replica too).
+    /// Only then does a stale point `Get` take the direct path; otherwise it
+    /// keeps the regular path, where the full `kvrpcpb::Context` (with
+    /// `stale_read` and the request's read ts) reaches
+    /// [`Self::try_get_fast`] / [`Self::try_batch_get_fast`] /
+    /// [`Self::try_cop_fast`] or [`Self::call_batch_cmd_bytes`].
+    fn serves_stale_read_fast(&self) -> bool {
         false
     }
 

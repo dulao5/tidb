@@ -1895,6 +1895,26 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         key: &Key,
         local_store_id: u64,
     ) -> Option<crate::local::LocalRegionMeta> {
+        self.try_get_cached_local_region(key, local_store_id, false)
+    }
+
+    /// tidb-one: like [`Self::try_get_cached_local_leader`], but for a stale
+    /// read, which any replica may serve: the region's peer on
+    /// `local_store_id`, whether it leads the region or not.
+    pub fn try_get_cached_local_replica(
+        &self,
+        key: &Key,
+        local_store_id: u64,
+    ) -> Option<crate::local::LocalRegionMeta> {
+        self.try_get_cached_local_region(key, local_store_id, true)
+    }
+
+    fn try_get_cached_local_region(
+        &self,
+        key: &Key,
+        local_store_id: u64,
+        any_replica: bool,
+    ) -> Option<crate::local::LocalRegionMeta> {
         if local_store_id == 0 {
             return None;
         }
@@ -1911,18 +1931,24 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         if cached.has_sync_flags(NEED_RELOAD_ON_ACCESS | NEED_DELAYED_RELOAD_READY) {
             return None;
         }
-        let leader = cached.region.leader.as_ref()?;
-        if leader.store_id != local_store_id {
-            return None;
-        }
+        let peer = match cached.region.leader.as_ref() {
+            Some(leader) if leader.store_id == local_store_id => leader,
+            _ if any_replica => cached
+                .region
+                .region
+                .peers
+                .iter()
+                .find(|peer| peer.store_id == local_store_id && !peer.is_witness)?,
+            _ => return None,
+        };
         let epoch = cached.region.region.region_epoch.as_ref();
         Some(crate::local::LocalRegionMeta {
             region_id: cached.region.region.id,
             epoch_conf_ver: epoch.map_or(0, |e| e.conf_ver),
             epoch_version: epoch.map_or(0, |e| e.version),
-            peer_id: leader.id,
-            peer_store_id: leader.store_id,
-            peer_role: leader.role,
+            peer_id: peer.id,
+            peer_store_id: peer.store_id,
+            peer_role: peer.role,
         })
     }
 
@@ -5265,6 +5291,43 @@ mod test {
         assert!(cache.get_cached_region_by_key(&key).is_none(), "the probe keeps the mark");
         cache.get_region_by_key(&key).await.unwrap();
         assert_eq!(client.get_region_count.load(SeqCst), 2, "the lookup reloads the marked region");
+    }
+
+    /// tidb-one: a stale read may be served by the local follower; a leader
+    /// read only by the local leader. A witness never serves a read.
+    #[tokio::test]
+    async fn cached_local_replica_admits_a_local_follower() {
+        let client = Arc::new(MockRetryClient::default());
+        let cache = RegionCache::new(client.clone());
+        let mut region = region_with_leader(7, b"a", b"z");
+        region.region.peers.push(metapb::Peer {
+            id: 108,
+            store_id: 208,
+            ..Default::default()
+        });
+        region.region.peers.push(metapb::Peer {
+            id: 109,
+            store_id: 209,
+            is_witness: true,
+            ..Default::default()
+        });
+        assert!(cache.add_region(region).await);
+        let key: Key = b"k".to_vec().into();
+        // Leader on store 207.
+        let leader = cache.try_get_cached_local_leader(&key, 207).unwrap();
+        assert_eq!((leader.peer_id, leader.peer_store_id), (107, 207));
+        let local = cache.try_get_cached_local_replica(&key, 207).unwrap();
+        assert_eq!(local.peer_id, 107);
+        // Follower on store 208.
+        assert!(cache.try_get_cached_local_leader(&key, 208).is_none());
+        let follower = cache.try_get_cached_local_replica(&key, 208).unwrap();
+        assert_eq!(
+            (follower.region_id, follower.peer_id, follower.peer_store_id),
+            (7, 108, 208)
+        );
+        assert!(cache.try_get_cached_local_replica(&key, 209).is_none());
+        assert!(cache.try_get_cached_local_replica(&key, 300).is_none());
+        assert!(cache.try_get_cached_local_replica(&key, 0).is_none());
     }
 
     #[tokio::test]

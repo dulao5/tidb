@@ -225,6 +225,16 @@ pub trait PdClient: Send + Sync + 'static {
         None
     }
 
+    /// tidb-one: fast lock-free lookup for a cached region with a replica
+    /// (leader or not) on `local_store_id`, which a stale read may read.
+    fn try_get_cached_local_replica(
+        &self,
+        _key: &Key,
+        _local_store_id: u64,
+    ) -> Option<crate::local::LocalRegionMeta> {
+        None
+    }
+
     /// Fast lock-free check that all `keys` belong to one cached region led by `local_store_id`.
     fn try_get_cached_local_leader_for_keys(
         &self,
@@ -2062,6 +2072,15 @@ where
     ) -> Option<crate::local::LocalRegionMeta> {
         self.region_cache
             .try_get_cached_local_leader(key, local_store_id)
+    }
+
+    fn try_get_cached_local_replica(
+        &self,
+        key: &Key,
+        local_store_id: u64,
+    ) -> Option<crate::local::LocalRegionMeta> {
+        self.region_cache
+            .try_get_cached_local_replica(key, local_store_id)
     }
 
     fn try_get_cached_local_leader_for_keys(

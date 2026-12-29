@@ -421,14 +421,22 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
             }
             let leader_read = !mu.replica_read_config.read_type.is_follower_read()
                 && !mu.replica_read_config.stale_read;
+            // tidb-one: a stale read may be served directly by the local
+            // replica (leader or follower) when the backend opts in; a
+            // replica it cannot serve yet falls back to the request plan.
+            let stale_read = mu.replica_read_config.stale_read;
             let is_killed = mu.variables.killed.load(std::sync::atomic::Ordering::Acquire) != 0
                 || mu
                     .variables
                     .kill_signal_handler
                     .as_ref()
                     .is_some_and(|h| h.handle_signal().is_err());
-            if leader_read
-                && matches!(mu.replica_read_config.read_type, crate::ReplicaReadType::Leader)
+            if ((leader_read
+                && matches!(
+                    mu.replica_read_config.read_type,
+                    crate::ReplicaReadType::Leader
+                ))
+                || stale_read)
                 && !is_killed
                 && crate::trace::current_client_span_context().is_none()
                 && mu
@@ -444,8 +452,11 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                     None => true,
                     Some(validator) => {
                         let opt = crate::oracle::OracleOption::of_scope(&mu.read_replica_scope);
-                        match validator.validate_read_timestamp_cached(snapshot_version, false, &opt)
-                        {
+                        match validator.validate_read_timestamp_cached(
+                            snapshot_version,
+                            stale_read,
+                            &opt,
+                        ) {
                             Some(Ok(())) => true,
                             Some(Err(err)) => {
                                 drop(mu);
@@ -457,15 +468,17 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                 };
                 if ts_cached_ok {
                     if let Some(reg) = crate::local::active_local_backend().filter(|reg| {
-                        (mu.resource_group_tagger.is_none()
+                        ((mu.resource_group_tagger.is_none()
                             && mu.transaction_resource_group_tagger.is_none())
-                            || reg.backend().may_omit_dynamic_resource_tag()
+                            || reg.backend().may_omit_dynamic_resource_tag())
+                            && (!stale_read || reg.backend().serves_stale_read_fast())
                     }) {
-                        if let Some(region) = self
-                            .store
-                            .rpc
-                            .try_get_cached_local_leader(&key, reg.store_id())
-                        {
+                        let region = if stale_read {
+                            self.store.rpc.try_get_cached_local_replica(&key, reg.store_id())
+                        } else {
+                            self.store.rpc.try_get_cached_local_leader(&key, reg.store_id())
+                        };
+                        if let Some(region) = region {
                             let started = std::time::Instant::now();
                             let (has_keyspace_id, keyspace_id) = match self.store.keyspace {
                                 Keyspace::Enable { keyspace_id } => (true, keyspace_id),
@@ -497,6 +510,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                                 resolved_locks: &[],
                                 request_source: &mu.request_source.get_request_source(),
                                 resource_group_name: rg_name,
+                                stale_read,
                             };
                             match reg.backend().try_direct_get_fast(direct_req) {
                                 crate::local::LocalCallOutcome::Handled(Ok(resp)) => {

@@ -12,10 +12,10 @@ index 1e6f4fe5d7..f5c098abc2 100644
  mod pd;
 diff --git a/src/local.rs b/src/local.rs
 new file mode 100644
-index 0000000000..ba923bf5c9
+index 0000000000..b76a445aa1
 --- /dev/null
 +++ b/src/local.rs
-@@ -0,0 +1,357 @@
+@@ -0,0 +1,375 @@
 +// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 +
 +//! In-process local TiKV store hooks for embedded deployments (`tidb-one`).
@@ -87,6 +87,13 @@ index 0000000000..ba923bf5c9
 +    pub resolved_locks: &'a [u64],
 +    pub request_source: &'a str,
 +    pub resource_group_name: &'a str,
++    /// tidb-one: sets `kvrpcpb.Context.stale_read`; the read ts is `version`
++    /// and `region` names the local replica, which may be a follower. A
++    /// backend serves it only when the replica's safe-ts covers `version`
++    /// and must otherwise return [`LocalCallOutcome::Fallback`], so the
++    /// regular path replies `DataIsNotReady` and retries the leader. A
++    /// backend that cannot serve stale reads must fall back when it is set.
++    pub stale_read: bool,
 +}
 +
 +/// Flat zero-protobuf response from direct local point `Get`.
@@ -169,6 +176,17 @@ index 0000000000..ba923bf5c9
 +    /// Only opt in if the backend can determine that attribution is
 +    /// disabled and independently checks storage metering on dispatch.
 +    fn may_omit_dynamic_resource_tag(&self) -> bool {
++        false
++    }
++
++    /// tidb-one: whether [`Self::try_direct_get_fast`] serves requests with
++    /// [`LocalDirectGetReq::stale_read`] set (on a follower replica too).
++    /// Only then does a stale point `Get` take the direct path; otherwise it
++    /// keeps the regular path, where the full `kvrpcpb::Context` (with
++    /// `stale_read` and the request's read ts) reaches
++    /// [`Self::try_get_fast`] / [`Self::try_batch_get_fast`] /
++    /// [`Self::try_cop_fast`] or [`Self::call_batch_cmd_bytes`].
++    fn serves_stale_read_fast(&self) -> bool {
 +        false
 +    }
 +
@@ -732,15 +750,25 @@ index 8a11a9658d..65e5507b06 100644
 
  /// The numbers behind every sharded metric, kept per thread.
 diff --git a/src/pd/client.rs b/src/pd/client.rs
-index 5780ac4864..e5d894b526 100644
+index 5780ac4864..0c37325e9f 100644
 --- a/src/pd/client.rs
 +++ b/src/pd/client.rs
-@@ -216,6 +216,27 @@ pub trait PdClient: Send + Sync + 'static {
+@@ -216,6 +216,37 @@ pub trait PdClient: Send + Sync + 'static {
      ///
      /// Mock and custom PD implementations that do not model PD membership may
      /// retain the source-compatible default of zero.
 +    /// Fast lock-free lookup for a cached region whose leader is `local_store_id`.
 +    fn try_get_cached_local_leader(
++        &self,
++        _key: &Key,
++        _local_store_id: u64,
++    ) -> Option<crate::local::LocalRegionMeta> {
++        None
++    }
++
++    /// tidb-one: fast lock-free lookup for a cached region with a replica
++    /// (leader or not) on `local_store_id`, which a stale read may read.
++    fn try_get_cached_local_replica(
 +        &self,
 +        _key: &Key,
 +        _local_store_id: u64,
@@ -763,7 +791,7 @@ index 5780ac4864..e5d894b526 100644
      async fn cluster_id(&self) -> u64 {
          0
      }
-@@ -2034,6 +2055,28 @@ where
+@@ -2034,6 +2065,37 @@ where
          Arc::clone(&self.pd).get_timestamp_async()
      }
 
@@ -774,6 +802,15 @@ index 5780ac4864..e5d894b526 100644
 +    ) -> Option<crate::local::LocalRegionMeta> {
 +        self.region_cache
 +            .try_get_cached_local_leader(key, local_store_id)
++    }
++
++    fn try_get_cached_local_replica(
++        &self,
++        key: &Key,
++        local_store_id: u64,
++    ) -> Option<crate::local::LocalRegionMeta> {
++        self.region_cache
++            .try_get_cached_local_replica(key, local_store_id)
 +    }
 +
 +    fn try_get_cached_local_leader_for_keys(
@@ -806,10 +843,10 @@ index 35be48e223..cb5d05ec00 100644
 
  /// Go `AffinityGroupState`: the runtime state of an affinity group. Go embeds
 diff --git a/src/region_cache.rs b/src/region_cache.rs
-index 00e32e5765..235bc025d3 100644
+index 00e32e5765..c0bbf5d959 100644
 --- a/src/region_cache.rs
 +++ b/src/region_cache.rs
-@@ -1888,6 +1888,89 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
+@@ -1888,6 +1888,115 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
      }
 
      // Retrieve cache entry by key. If there's no entry, query PD and update cache.
@@ -819,6 +856,26 @@ index 00e32e5765..235bc025d3 100644
 +        &self,
 +        key: &Key,
 +        local_store_id: u64,
++    ) -> Option<crate::local::LocalRegionMeta> {
++        self.try_get_cached_local_region(key, local_store_id, false)
++    }
++
++    /// tidb-one: like [`Self::try_get_cached_local_leader`], but for a stale
++    /// read, which any replica may serve: the region's peer on
++    /// `local_store_id`, whether it leads the region or not.
++    pub fn try_get_cached_local_replica(
++        &self,
++        key: &Key,
++        local_store_id: u64,
++    ) -> Option<crate::local::LocalRegionMeta> {
++        self.try_get_cached_local_region(key, local_store_id, true)
++    }
++
++    fn try_get_cached_local_region(
++        &self,
++        key: &Key,
++        local_store_id: u64,
++        any_replica: bool,
 +    ) -> Option<crate::local::LocalRegionMeta> {
 +        if local_store_id == 0 {
 +            return None;
@@ -836,18 +893,24 @@ index 00e32e5765..235bc025d3 100644
 +        if cached.has_sync_flags(NEED_RELOAD_ON_ACCESS | NEED_DELAYED_RELOAD_READY) {
 +            return None;
 +        }
-+        let leader = cached.region.leader.as_ref()?;
-+        if leader.store_id != local_store_id {
-+            return None;
-+        }
++        let peer = match cached.region.leader.as_ref() {
++            Some(leader) if leader.store_id == local_store_id => leader,
++            _ if any_replica => cached
++                .region
++                .region
++                .peers
++                .iter()
++                .find(|peer| peer.store_id == local_store_id && !peer.is_witness)?,
++            _ => return None,
++        };
 +        let epoch = cached.region.region.region_epoch.as_ref();
 +        Some(crate::local::LocalRegionMeta {
 +            region_id: cached.region.region.id,
 +            epoch_conf_ver: epoch.map_or(0, |e| e.conf_ver),
 +            epoch_version: epoch.map_or(0, |e| e.version),
-+            peer_id: leader.id,
-+            peer_store_id: leader.store_id,
-+            peer_role: leader.role,
++            peer_id: peer.id,
++            peer_store_id: peer.store_id,
++            peer_role: peer.role,
 +        })
 +    }
 +
@@ -899,7 +962,7 @@ index 00e32e5765..235bc025d3 100644
      pub async fn get_region_by_key(&self, key: &Key) -> Result<RegionWithLeader> {
          self.get_region_by_key_inner(key, None).await
      }
-@@ -4163,18 +4246,22 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
+@@ -4163,18 +4272,22 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                          return None;
                      }
                      let store_matches = stores.is_empty() || stores.contains(&store.meta.id);
@@ -929,7 +992,7 @@ index 00e32e5765..235bc025d3 100644
                          is_slow: store.health_status.is_slow(),
                          liveness: match StoreLiveness::from_encoded(
                              store.liveness.load(Ordering::Acquire),
-@@ -4781,6 +4868,26 @@ fn store_labels_match(current: &[metapb::StoreLabel], requested: &[metapb::Store
+@@ -4781,6 +4894,26 @@ fn store_labels_match(current: &[metapb::StoreLabel], requested: &[metapb::Store
      })
  }
 
@@ -956,7 +1019,7 @@ index 00e32e5765..235bc025d3 100644
  fn store_labels_are_same(left: &[metapb::StoreLabel], right: &[metapb::StoreLabel]) -> bool {
      left.len() == right.len() && store_labels_match(left, right)
  }
-@@ -4795,6 +4902,36 @@ fn is_grpc_unavailable(error: &Error) -> bool {
+@@ -4795,6 +4928,36 @@ fn is_grpc_unavailable(error: &Error) -> bool {
 
  #[cfg(test)]
  mod test {
@@ -993,7 +1056,51 @@ index 00e32e5765..235bc025d3 100644
      use std::collections::BTreeMap;
      use std::collections::HashMap;
      use std::collections::HashSet;
-@@ -7562,7 +7699,7 @@ mod test {
+@@ -5130,6 +5293,43 @@ mod test {
+         assert_eq!(client.get_region_count.load(SeqCst), 2, "the lookup reloads the marked region");
+     }
+
++    /// tidb-one: a stale read may be served by the local follower; a leader
++    /// read only by the local leader. A witness never serves a read.
++    #[tokio::test]
++    async fn cached_local_replica_admits_a_local_follower() {
++        let client = Arc::new(MockRetryClient::default());
++        let cache = RegionCache::new(client.clone());
++        let mut region = region_with_leader(7, b"a", b"z");
++        region.region.peers.push(metapb::Peer {
++            id: 108,
++            store_id: 208,
++            ..Default::default()
++        });
++        region.region.peers.push(metapb::Peer {
++            id: 109,
++            store_id: 209,
++            is_witness: true,
++            ..Default::default()
++        });
++        assert!(cache.add_region(region).await);
++        let key: Key = b"k".to_vec().into();
++        // Leader on store 207.
++        let leader = cache.try_get_cached_local_leader(&key, 207).unwrap();
++        assert_eq!((leader.peer_id, leader.peer_store_id), (107, 207));
++        let local = cache.try_get_cached_local_replica(&key, 207).unwrap();
++        assert_eq!(local.peer_id, 107);
++        // Follower on store 208.
++        assert!(cache.try_get_cached_local_leader(&key, 208).is_none());
++        let follower = cache.try_get_cached_local_replica(&key, 208).unwrap();
++        assert_eq!(
++            (follower.region_id, follower.peer_id, follower.peer_store_id),
++            (7, 108, 208)
++        );
++        assert!(cache.try_get_cached_local_replica(&key, 209).is_none());
++        assert!(cache.try_get_cached_local_replica(&key, 300).is_none());
++        assert!(cache.try_get_cached_local_replica(&key, 0).is_none());
++    }
++
+     #[tokio::test]
+     async fn missing_region_lookup_recovers_after_pd_backoff() {
+         let client = Arc::new(MockRetryClient::default());
+@@ -7562,7 +7762,7 @@ mod test {
                      peer_id: 11,
                      is_leader: true,
                      is_learner: false,
@@ -1002,7 +1109,7 @@ index 00e32e5765..235bc025d3 100644
                      is_slow: false,
                      liveness: ReplicaLiveness::Reachable,
                      attempts: 0,
-@@ -7574,7 +7711,7 @@ mod test {
+@@ -7574,7 +7774,7 @@ mod test {
                      peer_id: 12,
                      is_leader: false,
                      is_learner: true,
@@ -1556,21 +1663,29 @@ index 72ec078000..ac96a82f9c 100644
      pub fn keyspace(&self) -> Keyspace {
          self.keyspace
 diff --git a/src/transaction/kv_snapshot.rs b/src/transaction/kv_snapshot.rs
-index 1d73bda8c9..19bbb6af9d 100644
+index 1d73bda8c9..4c0ebfd549 100644
 --- a/src/transaction/kv_snapshot.rs
 +++ b/src/transaction/kv_snapshot.rs
-@@ -421,6 +421,133 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
+@@ -421,6 +421,147 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
              }
              let leader_read = !mu.replica_read_config.read_type.is_follower_read()
                  && !mu.replica_read_config.stale_read;
++            // tidb-one: a stale read may be served directly by the local
++            // replica (leader or follower) when the backend opts in; a
++            // replica it cannot serve yet falls back to the request plan.
++            let stale_read = mu.replica_read_config.stale_read;
 +            let is_killed = mu.variables.killed.load(std::sync::atomic::Ordering::Acquire) != 0
 +                || mu
 +                    .variables
 +                    .kill_signal_handler
 +                    .as_ref()
 +                    .is_some_and(|h| h.handle_signal().is_err());
-+            if leader_read
-+                && matches!(mu.replica_read_config.read_type, crate::ReplicaReadType::Leader)
++            if ((leader_read
++                && matches!(
++                    mu.replica_read_config.read_type,
++                    crate::ReplicaReadType::Leader
++                ))
++                || stale_read)
 +                && !is_killed
 +                && crate::trace::current_client_span_context().is_none()
 +                && mu
@@ -1586,8 +1701,11 @@ index 1d73bda8c9..19bbb6af9d 100644
 +                    None => true,
 +                    Some(validator) => {
 +                        let opt = crate::oracle::OracleOption::of_scope(&mu.read_replica_scope);
-+                        match validator.validate_read_timestamp_cached(snapshot_version, false, &opt)
-+                        {
++                        match validator.validate_read_timestamp_cached(
++                            snapshot_version,
++                            stale_read,
++                            &opt,
++                        ) {
 +                            Some(Ok(())) => true,
 +                            Some(Err(err)) => {
 +                                drop(mu);
@@ -1599,15 +1717,17 @@ index 1d73bda8c9..19bbb6af9d 100644
 +                };
 +                if ts_cached_ok {
 +                    if let Some(reg) = crate::local::active_local_backend().filter(|reg| {
-+                        (mu.resource_group_tagger.is_none()
++                        ((mu.resource_group_tagger.is_none()
 +                            && mu.transaction_resource_group_tagger.is_none())
-+                            || reg.backend().may_omit_dynamic_resource_tag()
++                            || reg.backend().may_omit_dynamic_resource_tag())
++                            && (!stale_read || reg.backend().serves_stale_read_fast())
 +                    }) {
-+                        if let Some(region) = self
-+                            .store
-+                            .rpc
-+                            .try_get_cached_local_leader(&key, reg.store_id())
-+                        {
++                        let region = if stale_read {
++                            self.store.rpc.try_get_cached_local_replica(&key, reg.store_id())
++                        } else {
++                            self.store.rpc.try_get_cached_local_leader(&key, reg.store_id())
++                        };
++                        if let Some(region) = region {
 +                            let started = std::time::Instant::now();
 +                            let (has_keyspace_id, keyspace_id) = match self.store.keyspace {
 +                                Keyspace::Enable { keyspace_id } => (true, keyspace_id),
@@ -1639,6 +1759,7 @@ index 1d73bda8c9..19bbb6af9d 100644
 +                                resolved_locks: &[],
 +                                request_source: &mu.request_source.get_request_source(),
 +                                resource_group_name: rg_name,
++                                stale_read,
 +                            };
 +                            match reg.backend().try_direct_get_fast(direct_req) {
 +                                crate::local::LocalCallOutcome::Handled(Ok(resp)) => {
