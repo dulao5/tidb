@@ -1399,6 +1399,15 @@ pub const TIDB_AUTO_ANALYZE_CONCURRENCY: &str = "tidb_auto_analyze_concurrency";
 pub const TIDB_ENABLE_DIST_TASK: &str = "tidb_enable_dist_task";
 /// `tidb_enable_partition_group`.
 pub const TIDB_ENABLE_PARTITION_GROUP: &str = "tidb_enable_partition_group";
+/// TiDBOneStaleReadTables (tidb-one) is a comma separated list of table names, each
+/// `table` or `db.table`. In autocommit SELECT statements, table scans of these tables
+/// read at (statement read ts - `tidb_one_stale_read_ms`) from the closest replica
+/// (stale read), while all other tables keep the normal read ts.
+/// Go `TiDBOneStaleReadTables`.
+pub const TIDB_ONE_STALE_READ_TABLES: &str = "tidb_one_stale_read_tables";
+/// TiDBOneStaleReadMs (tidb-one) is the staleness in milliseconds for `tidb_one_stale_read_tables`.
+/// Go `TiDBOneStaleReadMs`.
+pub const TIDB_ONE_STALE_READ_MS: &str = "tidb_one_stale_read_ms";
 /// TiDBMaxDistTaskNodes indicates the max node count that could be used by distributed execution framework.
 /// Go `TiDBMaxDistTaskNodes`.
 pub const TIDB_MAX_DIST_TASK_NODES: &str = "tidb_max_dist_task_nodes";

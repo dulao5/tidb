@@ -736,3 +736,56 @@ fn a_materialized_view_refresh_takes_the_error_levels_of_a_write() {
         }
     }
 }
+
+/// tidb-one `tidb_one_stale_read_tables` / `tidb_one_stale_read_ms`: the
+/// statement carries the listed tables only for an autocommit SELECT outside
+/// a transaction (Go `oneStaleReadMs`'s session half).
+#[test]
+fn one_stale_read_applies_only_to_autocommit_selects() {
+    let mut session = Session::new();
+    session.statement_in_select = true;
+    assert!(session.statement_context(false).one_stale_read().is_none());
+
+    session
+        .run("SET tidb_one_stale_read_tables = ' Items , game.Masters '")
+        .unwrap();
+    session.statement_in_select = true;
+    let ctx = session.statement_context(false);
+    let read = ctx.one_stale_read().expect("an autocommit SELECT reads stale");
+    assert_eq!(read.ms, 3000);
+    assert!(read.tables.contains(None, "items"));
+    assert!(read.tables.contains(Some("game"), "masters"));
+    assert!(!read.tables.contains(Some("other"), "masters"));
+    assert!(!ctx.in_transaction());
+    // Readers below a `SELECT ... FOR UPDATE` lock read the latest data.
+    assert!(ctx.without_one_stale_read().unwrap().one_stale_read().is_none());
+
+    session.run("SET tidb_one_stale_read_ms = 1500").unwrap();
+    session.statement_in_select = true;
+    assert_eq!(session.statement_context(false).one_stale_read().unwrap().ms, 1500);
+
+    // Not a SELECT.
+    session.statement_in_select = false;
+    assert!(session.statement_context(false).one_stale_read().is_none());
+
+    // An explicit transaction.
+    session.run("BEGIN").unwrap();
+    session.statement_in_select = true;
+    let ctx = session.statement_context(false);
+    assert!(ctx.in_transaction());
+    assert!(ctx.one_stale_read().is_none());
+    session.run("COMMIT").unwrap();
+
+    // autocommit = 0.
+    session.run("SET autocommit = 0").unwrap();
+    session.statement_in_select = true;
+    assert!(session.statement_context(false).one_stale_read().is_none());
+    session.run("SET autocommit = 1").unwrap();
+    session.statement_in_select = true;
+    assert!(session.statement_context(false).one_stale_read().is_some());
+
+    // No table listed.
+    session.run("SET tidb_one_stale_read_tables = ''").unwrap();
+    session.statement_in_select = true;
+    assert!(session.statement_context(false).one_stale_read().is_none());
+}

@@ -2885,6 +2885,9 @@ pub struct StmtContextData {
     in_transaction: bool,
     /// Go `SessionVars.TxnCtx.IsExplicit`.
     txn_is_explicit: bool,
+    /// tidb-one per-table stale read (`tidb_one_stale_read_tables`): set
+    /// only for an autocommit, non-staleness SELECT outside a transaction.
+    one_stale_read: Option<tidb_variable::one_stale_read::OneStaleRead>,
     /// The statement continues (or lazily opens) an optimistic transaction,
     /// whose membuffer outlives it: the in-process store keeps its staged
     /// keys in [`Self::staged_writes`] (see
@@ -3940,6 +3943,13 @@ context_configuration! {
     #[must_use]
     pub fn with_txn_is_explicit(mut self, explicit: bool) -> Self {
         self.txn_is_explicit = explicit;
+        self
+    }
+
+    /// Records the tidb-one per-table stale read the statement may use.
+    #[must_use]
+    pub fn with_one_stale_read(mut self, read: Option<tidb_variable::one_stale_read::OneStaleRead>) -> Self {
+        self.one_stale_read = read;
         self
     }
     /// Marks the statement as part of an optimistic transaction.
@@ -5021,6 +5031,7 @@ statement_context_fields! {
             pessimistic_transaction: false,
             in_transaction: false,
             txn_is_explicit: false,
+            one_stale_read: None,
             // Go `vardef.DefTiDBRedactLog`.
             optimistic_transaction: false,
             pessimistic_check_in_prewrite: false,
@@ -7645,6 +7656,20 @@ impl StmtContext {
         self.txn_is_explicit
     }
 
+    /// Go `SessionVars.InTxn() || !SessionVars.IsAutocommit()`: the
+    /// statement runs in a multi-statement transaction.
+    #[must_use]
+    pub fn in_transaction(&self) -> bool {
+        self.in_transaction
+    }
+
+    /// The tidb-one per-table stale read of an autocommit SELECT, if the
+    /// session lists tables (`tidb_one_stale_read_tables`).
+    #[must_use]
+    pub fn one_stale_read(&self) -> Option<&tidb_variable::one_stale_read::OneStaleRead> {
+        self.one_stale_read.as_ref()
+    }
+
     /// Go `StmtCtx.TiFlashEngineRemovedDueToStrictSQLMode`.
     #[must_use]
     pub fn tiflash_engine_removed_due_to_strict_sql_mode(&self) -> bool {
@@ -8598,6 +8623,18 @@ impl StmtContext {
         let view = self.txn_store.as_ref()?.own_snapshot_view()?;
         let mut ctx = self.clone();
         ctx.0.txn_store = Some(Arc::from(view));
+        Some(ctx)
+    }
+
+    /// tidb-one Go `oneStaleReadMs`'s `b.inSelectLockStmt`: this statement
+    /// without its per-table stale read, for the readers below a
+    /// `SELECT ... FOR UPDATE` lock, which must read the latest data. `None`
+    /// when the statement has no per-table stale read.
+    #[must_use]
+    pub fn without_one_stale_read(&self) -> Option<Self> {
+        self.one_stale_read.as_ref()?;
+        let mut ctx = self.clone();
+        ctx.0.one_stale_read = None;
         Some(ctx)
     }
 

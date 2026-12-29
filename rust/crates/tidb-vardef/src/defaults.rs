@@ -592,6 +592,8 @@ pub const DEF_TIDB_WORKLOAD_BASED_LEARNING_INTERVAL: i64 = 86400000000000;
 pub const DEF_TIDB_ENABLE_DIST_TASK: bool = true;
 /// Default for `tidb_enable_partition_group` (`false`).
 pub const DEF_TIDB_ENABLE_PARTITION_GROUP: bool = false;
+/// Default for `tidb_one_stale_read_ms` (`3000`).
+pub const DEF_TIDB_ONE_STALE_READ_MS: u64 = 3000;
 /// Go `DefTiDBMaxDistTaskNodes` (= `-1`).
 pub const DEF_TIDB_MAX_DIST_TASK_NODES: i64 = -1;
 /// Go `DefTiDBEnableFastCreateTable` (= `true`).

@@ -135,6 +135,9 @@ pub(crate) struct TableRead<D = tidb_proto::tipb::DagRequest> {
     pub intermediate_output_types: Vec<Vec<FieldType>>,
     /// Go `SetTiDBServerID`: the one TiDB a `kv.TiDB` read goes to.
     pub tidb_server_id: Option<u64>,
+    /// tidb-one Go `applyOneStaleRead`'s `ms`: when positive, a stale read of
+    /// the closest replica this many milliseconds before `start_ts`.
+    pub one_stale_ms: u64,
 }
 
 impl<D> TableRead<D> {
@@ -166,6 +169,7 @@ impl<D> TableRead<D> {
             mem_tracker: None,
             intermediate_output_types: Vec::new(),
             tidb_server_id: None,
+            one_stale_ms: 0,
         }
     }
 }
@@ -301,6 +305,9 @@ pub(crate) fn open_table_read<'a>(
             .set_allow_unordered_response(!read.keep_order)
             .set_desc(read.desc)
             .set_mem_tracker(memory_tracker.clone());
+        if read.store_type == tidb_kv::store_type::StoreType::TiKv {
+            apply_one_stale_read(&mut builder, read.start_ts, read.one_stale_ms);
+        }
         // Go reads `builder.Request.ReplicaRead`, which an RC-check read has
         // turned to the leader.
         let adjuster = closest_read_adjuster(
@@ -349,6 +356,21 @@ pub(crate) fn open_table_read<'a>(
             .with_cop_response_sink(statement.cop_response_sink.clone())
             .with_memory_tracker(memory_tracker))
     })
+}
+
+/// tidb-one Go `applyOneStaleRead`: turns the request into a stale read of
+/// the closest replica (zone, then `closest-read-labels` such as host) at
+/// `start_ts`'s physical time minus `ms`. Leaves a read without a timestamp,
+/// or one whose stale timestamp would not be positive, unchanged.
+fn apply_one_stale_read(builder: &mut RequestBuilder, start_ts: u64, ms: u64) {
+    let Some(stale_ts) = tidb_variable::one_stale_read::stale_start_ts(start_ts, ms) else {
+        return;
+    };
+    builder
+        .set_start_ts(stale_ts)
+        .set_is_staleness(true)
+        .set_replica_read(tidb_kv::ReplicaReadType::Closest)
+        .set_read_replica_scope(tidb_config::config_tree::config::get_txn_scope_from_config());
 }
 
 /// Go `distsql.Select`'s `kv.ClientSendOption` and request ctx around the
@@ -737,6 +759,37 @@ mod tests {
         column.field_type = column.field_type.with_elems(["replacement"]);
         let retained = crate::dag_request::column_into_pb(descriptor);
         assert_eq!(retained.elems, ["updated", "\u{fffd}\u{fffd}"]);
+    }
+
+    /// tidb-one `applyOneStaleRead`: a listed table's request reads the
+    /// closest replica `ms` back as a stale read; without a staleness or a
+    /// timestamp it is left alone.
+    #[test]
+    fn one_stale_read_turns_the_request_into_a_closest_stale_read() {
+        let physical = 1_766_000_000_000u64;
+        let start_ts = (physical << 18) | 5;
+        let build = |ms: u64, start_ts: u64| {
+            let mut builder = RequestBuilder::new();
+            builder.set_start_ts(start_ts).set_non_partitioned_key_ranges(vec![]);
+            apply_one_stale_read(&mut builder, start_ts, ms);
+            builder.build().unwrap()
+        };
+        let stale = build(3000, start_ts);
+        assert_eq!(stale.start_ts, (physical - 3000) << 18);
+        assert!(stale.is_staleness);
+        assert_eq!(stale.replica_read, tidb_kv::ReplicaReadType::Closest);
+        let scope = tidb_config::config_tree::config::get_txn_scope_from_config();
+        assert_eq!(stale.read_replica_scope, scope);
+        if scope != "global" {
+            assert_eq!(stale.match_store_labels[0].key, "zone");
+            assert_eq!(stale.match_store_labels[0].value, scope);
+        }
+        for (ms, ts) in [(0, start_ts), (3000, 0), (3000, 3000 << 18)] {
+            let normal = build(ms, ts);
+            assert_eq!(normal.start_ts, ts);
+            assert!(!normal.is_staleness);
+            assert_eq!(normal.replica_read, tidb_kv::ReplicaReadType::Leader);
+        }
     }
 
     #[test]

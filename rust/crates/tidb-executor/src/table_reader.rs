@@ -304,6 +304,10 @@ pub struct TableReaderExecutor {
     /// Go `dummy`: not a real reader, only the KV ranges a union scan reads
     /// the cached or temporary table's rows over (`setDummy`).
     dummy: bool,
+    /// tidb-one Go `oneStaleMs`: when positive, the reader's requests are a
+    /// stale read of the closest replica this many milliseconds back
+    /// (`tidb_one_stale_read_tables`).
+    one_stale_ms: u64,
 }
 
 impl TableReaderExecutor {
@@ -413,6 +417,7 @@ impl TableReaderExecutor {
             dag_size: e.dag.len(),
             plan_memo: Arc::default(),
             dummy: false,
+            one_stale_ms: 0,
             meta: e.meta,
         };
         let statement = crate::remote_scan::pushdown_statement_context(&reader.ctx);
@@ -533,7 +538,32 @@ impl TableReaderExecutor {
                 reader.partitions = Some(pids);
             }
         }
+        // tidb-one Go `buildNoRangeTableReader`: `e.oneStaleMs =
+        // b.oneStaleReadMs(tbl, v.StoreType)`.
+        reader.one_stale_ms = reader.one_stale_read_ms(ctx, is);
         Ok(Some(reader))
+    }
+
+    /// tidb-one Go `oneStaleReadMs`: the staleness in milliseconds of this
+    /// reader's requests, or `0` for a normal read. Only a TiKV read of a
+    /// table listed in `tidb_one_stale_read_tables` within an autocommit
+    /// SELECT (see [`crate::StmtContext::one_stale_read`]) is stale.
+    fn one_stale_read_ms(&self, ctx: &crate::StmtContext, is: &tidb_infoschema::SessionExtendedInfoSchema) -> u64 {
+        let Some(read) = ctx.one_stale_read() else {
+            return 0;
+        };
+        if self.store_type != tidb_kv::store_type::StoreType::TiKv
+            || self.dummy
+            || ctx.in_transaction()
+            || ctx.is_staleness()
+        {
+            return 0;
+        }
+        let Ok(table) = self.scanned_table_info() else {
+            return 0;
+        };
+        let table = table.read();
+        one_stale_ms_of_table(read, table.name.lowercase(), || is.schema_name_by_table_id(table.id))
     }
 
     /// The scan's table metadata (shared, not copied).
@@ -649,6 +679,7 @@ impl TableReaderExecutor {
             // Go: a temporary table's reader is a dummy; its rows are the
             // union scan's.
             dummy: temporary,
+            one_stale_ms: 0,
         })
     }
 
@@ -757,6 +788,9 @@ impl TableReaderExecutor {
     /// Go `setDummy`.
     pub(crate) fn set_dummy(&mut self) {
         self.dummy = true;
+        // tidb-one: a dummy reader sends no request (Go `oneStaleReadMs`
+        // reads the latest data in a union scan's transaction anyway).
+        self.one_stale_ms = 0;
     }
 
     /// Go `physicalTableID` and whether the table has a common handle.
@@ -846,6 +880,7 @@ impl TableReaderExecutor {
                 // Go `memTracker`, `NewTracker(e.ID(), -1)` under the statement's.
                 mem_tracker: self.mem_tracker.clone(),
                 tidb_server_id,
+                one_stale_ms: self.one_stale_ms,
                 ..crate::cop_reader::TableRead::new(statement, dag, key_ranges, self.start_ts, self.meta.ret_field_types().to_vec())
             },
         )
@@ -1262,6 +1297,43 @@ impl ReaderPlanMemo {
     fn net_data_size(&self, table_plan: &PhysicalPlan, enable_chunk_rpc: bool) -> f64 {
         *self.net_data_size[usize::from(enable_chunk_rpc)]
             .get_or_init(|| table_plan.cop_net_data_size(false, enable_chunk_rpc))
+    }
+}
+
+/// tidb-one Go `oneStaleReadMs`'s table half: `read.ms` when the table
+/// (`table_l`, lowercased) is listed in `tidb_one_stale_read_tables`, either
+/// unqualified or as `db.table`; `0` otherwise. `schema` resolves the table's
+/// database only when a qualified entry needs it.
+fn one_stale_ms_of_table(
+    read: &tidb_variable::one_stale_read::OneStaleRead,
+    table_l: &str,
+    schema: impl FnOnce() -> Option<String>,
+) -> u64 {
+    let listed = read.tables.contains(None, table_l)
+        || (read.tables.has_qualified() && schema().is_some_and(|db| read.tables.contains(Some(&db), table_l)));
+    if listed { read.ms } else { 0 }
+}
+
+#[cfg(test)]
+mod one_stale_read_tests {
+    use super::one_stale_ms_of_table;
+    use tidb_variable::one_stale_read::{OneStaleRead, OneStaleReadTables};
+
+    /// `tidb_one_stale_read_tables` picks tables by name, any database for an
+    /// unqualified entry and only the named one for `db.table`.
+    #[test]
+    fn only_listed_tables_read_stale() {
+        let read = OneStaleRead { tables: OneStaleReadTables::parse("items, game.masters").unwrap(), ms: 1500 };
+        let no_schema = || -> Option<String> { panic!("an unqualified hit needs no schema") };
+        assert_eq!(one_stale_ms_of_table(&read, "items", no_schema), 1500);
+        assert_eq!(one_stale_ms_of_table(&read, "masters", || Some("Game".to_owned())), 1500);
+        assert_eq!(one_stale_ms_of_table(&read, "masters", || Some("other".to_owned())), 0);
+        assert_eq!(one_stale_ms_of_table(&read, "masters", || None), 0);
+        assert_eq!(one_stale_ms_of_table(&read, "user_items", || Some("game".to_owned())), 0);
+
+        let plain = OneStaleRead { tables: OneStaleReadTables::parse("items").unwrap(), ms: 3000 };
+        let unused = || -> Option<String> { panic!("no qualified entry, no schema lookup") };
+        assert_eq!(one_stale_ms_of_table(&plain, "orders", unused), 0);
     }
 }
 

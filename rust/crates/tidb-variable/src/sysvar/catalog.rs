@@ -345,6 +345,8 @@ mod registry_tests {
         assert!(expected.insert("tidb_one_txn_handoff".to_owned()));
         assert!(expected.insert("tidb_one_session_group".to_owned()));
         assert!(expected.insert("tidb_one_session_track".to_owned()));
+        assert!(expected.insert("tidb_one_stale_read_ms".to_owned()));
+        assert!(expected.insert("tidb_one_stale_read_tables".to_owned()));
         let rust_only: Vec<_> = rust.difference(&expected).collect();
         let missing: Vec<_> = expected.difference(&rust).collect();
         assert!(

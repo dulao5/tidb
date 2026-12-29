@@ -2130,6 +2130,17 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     // The statement's reads.
                     .with_replica_read(replica_read)
                     .with_read_consistency(read_replica_scope, is_staleness)
+                    // tidb-one Go `oneStaleReadMs`'s statement half: an
+                    // autocommit SELECT outside a transaction that is not
+                    // already a stale or historical read.
+                    .with_one_stale_read(
+                        vars.one_stale_read().filter(|_| {
+                            !in_multi_statement_txn
+                                && !is_staleness
+                                && vars.snapshot_ts() == 0
+                                && *self.statement_in_select_ref()
+                        }),
+                    )
                     .with_tiflash_replica_read(vars.tiflash_replica_read())
                     .with_weak_consistency(self.stmt_weak_consistency())
                     .with_query_cop_store_limit(vars.query_cop_store_limit() as isize)

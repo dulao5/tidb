@@ -968,6 +968,10 @@ pub struct SessionVars {
     pub(crate) lock_wait_timeout: u64,
     /// Go `SessionVars.ReplicaClosestReadThreshold`, maintained by `tidb_adaptive_closest_read_threshold`'s `SetSession`.
     pub(crate) replica_closest_read_threshold: i64,
+    /// tidb-one Go `SessionVars.OneStaleReadTables`, maintained by `tidb_one_stale_read_tables`'s `SetSession`.
+    pub(crate) one_stale_read_tables: Option<std::sync::Arc<crate::one_stale_read::OneStaleReadTables>>,
+    /// tidb-one Go `SessionVars.OneStaleReadMs`, maintained by `tidb_one_stale_read_ms`'s `SetSession`.
+    pub(crate) one_stale_read_ms: u64,
     /// Go `SessionVars.LoadBasedReplicaReadThreshold`, maintained by `tidb_load_based_replica_read_threshold`'s `SetSession`.
     pub(crate) load_based_replica_read_threshold: i64,
     /// Go `SessionVars.TiKVClientReadTimeout`, maintained by `tikv_client_read_timeout`'s `SetSession`.
@@ -1233,6 +1237,8 @@ impl Default for SessionVars {
             enabled_rate_limit_action: crate::vars_typed::registry_enabled_rate_limit_action(),
             lock_wait_timeout: crate::vars_typed::registry_lock_wait_timeout(),
             replica_closest_read_threshold: crate::vars_typed::registry_replica_closest_read_threshold(),
+            one_stale_read_tables: None,
+            one_stale_read_ms: tidb_vardef::defaults::DEF_TIDB_ONE_STALE_READ_MS,
             load_based_replica_read_threshold: crate::vars_typed::registry_load_based_replica_read_threshold(),
             tikv_client_read_timeout: crate::vars_typed::registry_tikv_client_read_timeout(),
             isolation_read_engines: crate::vars_typed::registry_isolation_read_engines(),
@@ -3506,6 +3512,28 @@ impl SessionVars {
     /// `tidb_one_session_group`'s `GetSession`.
     pub(crate) fn get_session_tidb_one_session_group(&self) -> Result<String, VarError> {
         Ok(self.tidb_one_session_group.to_string())
+    }
+
+    /// tidb-one `tidb_one_stale_read_tables`'s `SetSession`.
+    pub(crate) fn set_session_tidb_one_stale_read_tables(&mut self, value: &str) -> Result<(), VarError> {
+        self.one_stale_read_tables = crate::one_stale_read::OneStaleReadTables::parse(value);
+        Ok(())
+    }
+
+    /// tidb-one `tidb_one_stale_read_ms`'s `SetSession`.
+    pub(crate) fn set_session_tidb_one_stale_read_ms(&mut self, value: &str) -> Result<(), VarError> {
+        self.one_stale_read_ms = crate::one_stale_read::parse_stale_read_ms(value);
+        Ok(())
+    }
+
+    /// tidb-one per-table stale read: the listed tables and the staleness,
+    /// `None` while `tidb_one_stale_read_tables` lists no table.
+    #[must_use]
+    pub fn one_stale_read(&self) -> Option<crate::one_stale_read::OneStaleRead> {
+        self.one_stale_read_tables.as_ref().map(|tables| crate::one_stale_read::OneStaleRead {
+            tables: std::sync::Arc::clone(tables),
+            ms: self.one_stale_read_ms,
+        })
     }
 
     pub(crate) fn set_session_tidb_one_found_rows(&mut self, value: &str) -> Result<(), VarError> {

@@ -6810,6 +6810,10 @@ fn build_with_state(
             // snapshot (`getSnapshotTS`).
             let lock_ctx = ctx.for_update_view();
             let ctx = lock_ctx.as_ref().unwrap_or(ctx);
+            // tidb-one `tidb_one_stale_read_tables`: no reader below a lock
+            // reads stale (Go `oneStaleReadMs`'s `b.inSelectLockStmt`).
+            let latest_ctx = ctx.without_one_stale_read();
+            let ctx = latest_ctx.as_ref().unwrap_or(ctx);
             let child = build_with_state(only_child(plan)?, catalog, ctx, state)?;
             select_lock_executor(lock, child, catalog, ctx)
         }
