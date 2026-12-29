@@ -1555,7 +1555,7 @@ fn key_bytes(key: &Key) -> &[u8] {
 /// without virtual columns and sorted by its `compareExec` when the order
 /// needs it.
 pub(crate) fn build_mem_table_reader(
-    mem_buf_snap: Arc<tidb_kv::mem_buffer::MemBufferSnapshot>,
+    mem_buffer: UnionScanMemBuffer,
     table: tidb_model::GoShared<tidb_model::TableInfo>,
     conditions: Vec<tidb_expr::expression::Expression>,
     schema: &Schema,
@@ -1592,7 +1592,7 @@ pub(crate) fn build_mem_table_reader(
             compare.need_extra_sorting,
         );
         let rows = mem_reader
-            .get_mem_rows(&*mem_buf_snap, Some(compare))
+            .get_mem_rows(&mem_buffer, Some(compare))
             .map_err(crate::union_scan::from_mem_reader_error)?;
         Ok(Box::new(crate::mem_reader::DefaultRowsIter::new(rows)) as Box<dyn crate::mem_reader::MemRowsIter>)
     }))
@@ -1606,7 +1606,7 @@ pub(crate) fn build_mem_table_reader(
 /// read keeps order.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_mem_index_merge_reader(
-    mem_buf_snap: Arc<tidb_kv::mem_buffer::MemBufferSnapshot>,
+    mem_buffer: UnionScanMemBuffer,
     table: &crate::TableCommon,
     merge: &tidb_planner_core_operator_physicalop::PhysicalIndexMergeReader,
     conditions: Vec<tidb_expr::expression::Expression>,
@@ -1707,7 +1707,7 @@ pub(crate) fn build_mem_index_merge_reader(
             partition_mode,
             keep_order,
         );
-        let handles = merge_reader.get_handles(&*mem_buf_snap).map_err(crate::union_scan::from_mem_reader_error)?;
+        let handles = merge_reader.get_handles(&mem_buffer).map_err(crate::union_scan::from_mem_reader_error)?;
         if handles.is_empty() {
             return Ok(Box::new(crate::mem_reader::DefaultRowsIter::new(Vec::new())) as Box<dyn crate::mem_reader::MemRowsIter>);
         }
@@ -1739,7 +1739,7 @@ pub(crate) fn build_mem_index_merge_reader(
             false,
             false,
         );
-        let mut rows = mem_tbl_reader.get_mem_rows(&*mem_buf_snap, None).map_err(crate::union_scan::from_mem_reader_error)?;
+        let mut rows = mem_tbl_reader.get_mem_rows(&mem_buffer, None).map_err(crate::union_scan::from_mem_reader_error)?;
         merge_reader.sort_rows_if_needed(&mut rows, Some(compare)).map_err(crate::union_scan::from_mem_reader_error)?;
         Ok(Box::new(crate::mem_reader::DefaultRowsIter::new(rows)) as Box<dyn crate::mem_reader::MemRowsIter>)
     }))
@@ -1749,7 +1749,7 @@ pub(crate) fn build_mem_index_merge_reader(
 /// entries of the index the open `IndexReaderExecutor` below a union scan
 /// reads, over its `kvRanges`, each decoded to its `outputColumns`.
 pub(crate) fn build_mem_index_reader(
-    mem_buf_snap: Arc<tidb_kv::mem_buffer::MemBufferSnapshot>,
+    mem_buffer: UnionScanMemBuffer,
     table: &tidb_model::TableInfo,
     index_id: i64,
     conditions: Vec<tidb_expr::expression::Expression>,
@@ -1790,7 +1790,7 @@ pub(crate) fn build_mem_index_reader(
             compare.need_extra_sorting,
         );
         let rows = mem_reader
-            .get_mem_rows(&*mem_buf_snap, Some(compare))
+            .get_mem_rows(&mem_buffer, Some(compare))
             .map_err(crate::union_scan::from_mem_reader_error)?;
         Ok(Box::new(crate::mem_reader::DefaultRowsIter::new(rows)) as Box<dyn crate::mem_reader::MemRowsIter>)
     }))
@@ -1802,7 +1802,7 @@ pub(crate) fn build_mem_index_reader(
 /// `groupedKVRanges`), then the buffered rows of those handles, decoded over
 /// its `columns`.
 pub(crate) fn build_mem_index_lookup_reader(
-    mem_buf_snap: Arc<tidb_kv::mem_buffer::MemBufferSnapshot>,
+    mem_buffer: UnionScanMemBuffer,
     table: tidb_model::GoShared<tidb_model::TableInfo>,
     index_id: i64,
     conditions: Vec<tidb_expr::expression::Expression>,
@@ -1847,7 +1847,7 @@ pub(crate) fn build_mem_index_lookup_reader(
         let mut num_handles = 0;
         for (physical_table_id, ranges) in groups {
             idx_reader.set_kv_ranges(ranges.iter().map(|range| (range.start_key.clone(), range.end_key.clone())).collect());
-            let handles = idx_reader.get_mem_rows_handle(&*mem_buf_snap).map_err(crate::union_scan::from_mem_reader_error)?;
+            let handles = idx_reader.get_mem_rows_handle(&mem_buffer).map_err(crate::union_scan::from_mem_reader_error)?;
             if handles.is_empty() {
                 continue;
             }
@@ -1887,20 +1887,34 @@ pub(crate) fn build_mem_index_lookup_reader(
             keep_order,
             compare.need_extra_sorting,
         );
-        let rows = mem_reader.get_mem_rows(&*mem_buf_snap, Some(compare)).map_err(crate::union_scan::from_mem_reader_error)?;
+        let rows = mem_reader.get_mem_rows(&mem_buffer, Some(compare)).map_err(crate::union_scan::from_mem_reader_error)?;
         Ok(Box::new(crate::mem_reader::DefaultRowsIter::new(rows)) as Box<dyn crate::mem_reader::MemRowsIter>)
     }))
 }
 
-/// Go `UnionIter(memBuffer, cacheTable)`: the buffer's entries over the
-/// cached rows, its tombstones hiding theirs.
-pub(crate) fn union_cache_under_buffer(
-    cache: &tidb_kv::mem_buffer::MemBufferSnapshot,
-    buffer: &tidb_kv::mem_buffer::MemBufferSnapshot,
-) -> Arc<tidb_kv::mem_buffer::MemBufferSnapshot> {
-    let mut entries = cache.entries.clone();
-    entries.extend(buffer.entries.iter().map(|(key, value)| (key.clone(), value.clone())));
-    Arc::new(tidb_kv::mem_buffer::MemBufferSnapshot { entries })
+/// What a union scan's mem reader reads: the statement's snapshot of the
+/// buffer, and the temporary table data or cached table `getSnapIter` puts
+/// under it. Each range iterates both in place; a cached table is never copied.
+pub(crate) struct UnionScanMemBuffer {
+    /// Go `txn.GetMemBuffer()`.
+    pub mem_buffer: Arc<tidb_kv::mem_buffer::MemBufferSnapshot>,
+    /// Go `TemporaryTableData`, or else `cacheTable`.
+    pub snap_cache: Option<Arc<tidb_kv::mem_buffer::MemBufferSnapshot>>,
+}
+
+impl MemBufferSource for UnionScanMemBuffer {
+    fn snapshot_iter(&self, start: &Key, end: &Key, reverse: bool) -> Result<Box<dyn ScanIter>, MemReaderError> {
+        self.mem_buffer.snapshot_iter(start, end, reverse)
+    }
+
+    fn snap_cache_iter(
+        &self,
+        start: &Key,
+        end: &Key,
+        reverse: bool,
+    ) -> Result<Option<Box<dyn ScanIter>>, MemReaderError> {
+        self.snap_cache.as_ref().map(|cache| cache.snapshot_iter(start, end, reverse)).transpose()
+    }
 }
 
 /// Go `getSnapIter`'s `TemporaryTableData`: the session's temporary-table
@@ -2076,6 +2090,42 @@ mod tests {
         }
         iter.close();
         assert_eq!(live, vec![(b"k2".to_vec(), b"live".to_vec())]);
+    }
+
+    /// Go `getSnapIter` under a real buffer and a cached table: the buffer
+    /// shadows the cache per key, a tombstone hides the cached row, only the
+    /// asked range is read, in either direction.
+    #[test]
+    fn a_union_scan_reads_the_buffer_over_the_cached_table_in_place() {
+        let snapshot = |pairs: &[(&[u8], &[u8])]| {
+            Arc::new(tidb_kv::mem_buffer::MemBufferSnapshot {
+                entries: pairs.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect(),
+            })
+        };
+        let cache = snapshot(&[(b"k1", b"c1"), (b"k2", b"c2"), (b"k3", b"c3"), (b"k4", b"c4")]);
+        let source = UnionScanMemBuffer {
+            mem_buffer: snapshot(&[(b"k2", b"b2"), (b"k3", b""), (b"k35", b"b35")]),
+            snap_cache: Some(Arc::clone(&cache)),
+        };
+        let read = |source: &UnionScanMemBuffer, reverse| {
+            let mut got = Vec::new();
+            iter_txn_mem_buffer(source, &[(key(b"k2"), key(b"k4"))], reverse, |k, v| {
+                got.push((k.as_bytes().to_vec(), v.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+            got
+        };
+        let mut want = vec![(b"k2".to_vec(), b"b2".to_vec()), (b"k35".to_vec(), b"b35".to_vec())];
+        assert_eq!(read(&source, false), want);
+        want.reverse();
+        assert_eq!(read(&source, true), want);
+
+        let source = UnionScanMemBuffer { mem_buffer: snapshot(&[]), snap_cache: Some(cache) };
+        assert_eq!(
+            read(&source, false),
+            vec![(b"k2".to_vec(), b"c2".to_vec()), (b"k3".to_vec(), b"c3".to_vec())]
+        );
     }
 
     /// Go's union puts the buffer OVER the cached/temporary-table source, so

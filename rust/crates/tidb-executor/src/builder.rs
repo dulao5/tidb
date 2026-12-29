@@ -83,7 +83,7 @@ use tidb_infoschema::SessionExtendedInfoSchema;
 use crate::batch_point_get::batch_point_get_executor;
 use crate::index_merge_reader::{build_partial_index_worker, build_partial_table_worker, index_merge_partition_indexes};
 use crate::internal_exec::{GoExecutorTrace, SqlKillerCheckExec, go_executor_next_region};
-use crate::mem_reader::{build_mem_index_lookup_reader, build_mem_index_merge_reader, build_mem_index_reader, build_mem_table_reader, temporary_table_snapshot, union_cache_under_buffer};
+use crate::mem_reader::{build_mem_index_lookup_reader, build_mem_index_merge_reader, build_mem_index_reader, build_mem_table_reader, temporary_table_snapshot, UnionScanMemBuffer};
 use crate::mem_table_retrieval::{MEMTABLE_RETRIEVER_TABLES, MEMTABLE_RETRIEVER_UNCHARGED_TABLES, MemoryTableRowsOrRetriever, cluster_table_reader_read, memory_table_rows, retrieval_error};
 use crate::point_get::{point_get_executor, register_snapshot_stats_on_close, with_select_lock};
 use tidb_ast::Stmt;
@@ -5002,7 +5002,7 @@ struct UnionScanSource {
     handle_offsets: Vec<usize>,
     snapshot: Arc<tidb_kv::mem_buffer::MemBufferSnapshot>,
     cache_table: Option<Arc<tidb_kv::mem_buffer::MemBufferSnapshot>>,
-    mem_snapshot: Arc<tidb_kv::mem_buffer::MemBufferSnapshot>,
+    mem_buffer: UnionScanMemBuffer,
 }
 
 /// The [`UnionScanSource`] of a union scan over `reader_plan`, or `None`
@@ -5066,11 +5066,11 @@ fn union_scan_source(
     // Go `getSnapIter`: the session's temporary table data, when it has any,
     // or else the table's cache, read under the buffer.
     let temporary_table_data = temporary_table_snapshot(ctx, &ranges)?;
-    let mem_snapshot = match temporary_table_data.as_ref().or(cache_table.as_ref()) {
-        Some(snap_cache) => union_cache_under_buffer(snap_cache, &snapshot),
-        None => Arc::clone(&snapshot),
+    let mem_buffer = UnionScanMemBuffer {
+        mem_buffer: Arc::clone(&snapshot),
+        snap_cache: temporary_table_data.or_else(|| cache_table.clone()),
     };
-    Ok(Some(UnionScanSource { reader, table, handle_offsets, snapshot, cache_table, mem_snapshot }))
+    Ok(Some(UnionScanSource { reader, table, handle_offsets, snapshot, cache_table, mem_buffer }))
 }
 
 /// Go `buildUnionScanFromReader`: the union scan over `child`, the reader
@@ -5085,7 +5085,7 @@ fn build_union_scan_from_reader(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<crate::union_scan::UnionScanExec<crate::StmtContext>, DriverError> {
-    let UnionScanSource { reader, table, handle_offsets, snapshot, cache_table, mem_snapshot } = source;
+    let UnionScanSource { reader, table, handle_offsets, snapshot, cache_table, mem_buffer } = source;
     // Go `handleCachedTable`: the reader is a dummy that only provides its KV
     // ranges, and the mem reader reads the cache under the buffer.
     if cache_table.is_some() {
@@ -5201,7 +5201,7 @@ fn build_union_scan_from_reader(
     // Go `UnionScanExec.open`'s mem reader of the reader below it.
     let build_added_rows = match reader_plan {
         PhysicalPlan::IndexMergeReader(merge) => build_mem_index_merge_reader(
-            Arc::clone(&mem_snapshot),
+            mem_buffer,
             &table,
             merge,
             union_scan_conditions,
@@ -5211,7 +5211,7 @@ fn build_union_scan_from_reader(
             reader.keep_order,
         )?,
         PhysicalPlan::IndexLookUpReader(_) => build_mem_index_lookup_reader(
-            Arc::clone(&mem_snapshot),
+            mem_buffer,
             table.meta(),
             reader.index_id.ok_or_else(|| DriverError::unsupported("an index lookup's union scan has no index"))?,
             union_scan_conditions,
@@ -5220,7 +5220,7 @@ fn build_union_scan_from_reader(
             reader.keep_order,
         )?,
         PhysicalPlan::IndexReader(_) => build_mem_index_reader(
-            Arc::clone(&mem_snapshot),
+            mem_buffer,
             &table.read_meta(),
             reader.index_id.ok_or_else(|| DriverError::unsupported("an index reader's union scan has no index"))?,
             union_scan_conditions,
@@ -5229,7 +5229,7 @@ fn build_union_scan_from_reader(
             reader.keep_order,
         )?,
         _ => build_mem_table_reader(
-            Arc::clone(&mem_snapshot),
+            mem_buffer,
             table.meta(),
             union_scan_conditions,
             &schema,

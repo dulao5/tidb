@@ -251,6 +251,33 @@ fn cached_table_reads_come_from_its_copy_as_go() {
     rows(&mut session, "explain select * from test.tmp1");
 }
 
+/// Go `getSnapIter` iterates a cached table over the read's ranges: a
+/// statement that reads one row does not copy the others.
+#[test]
+fn a_cached_table_read_does_not_copy_the_table() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack
+        .factory
+        .open_session(session_context(167))
+        .expect("session opens");
+    const TABLE_BYTES: u64 = 256 * 4096;
+    rows(&mut session, "create table test.wide (id int primary key, k int, c varchar(4096), key (k))");
+    let values = (0..256).map(|id| format!("({id}, {id}, repeat('a', 4096))")).collect::<Vec<_>>().join(",");
+    rows(&mut session, &format!("insert into test.wide values {values}"));
+    rows(&mut session, "alter table test.wide cache");
+    for sql in [
+        "select /*+ use_index(wide, k) */ id, length(c) from test.wide where k = 7",
+        "select id, length(c) from test.wide where id > 6 and id < 8",
+    ] {
+        read_until_cached(&mut session, sql, &[vec![7, 4096]]);
+        let before = tidb_jemalloc::thread_allocated_bytes();
+        assert_eq!(int_rows(&mut session, sql), [vec![7, 4096]]);
+        let allocated = tidb_jemalloc::thread_allocated_bytes() - before;
+        assert!(session.read_from_table_cache(), "{sql}");
+        assert!(allocated < TABLE_BYTES / 2, "{sql} allocated {allocated} bytes");
+    }
+}
+
 /// Go `TestCacheTableBasicReadAndWrite` / `TestCacheTableWriteOperatorWaitLockLease`:
 /// a write to a cached table takes the WRITE lock before it commits, which
 /// waits out the readers' lease; readers then read the table itself until the
