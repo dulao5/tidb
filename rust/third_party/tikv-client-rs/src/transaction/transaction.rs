@@ -1259,13 +1259,13 @@ fn statement_trace_context_of(
     Some(context)
 }
 
-/// The shard a one-key pessimistic lock is sent with: its mutations and
+/// The shard a one-region pessimistic lock is sent with: its mutations and
 /// wake-up mode.
 type PessimisticLockShard = (Vec<kvrpcpb::Mutation>, i32);
 
 /// What [`send_pessimistic_lock_first`] made of a lock request.
 enum FirstLock {
-    /// TiKV locked the key: nothing for the retry layers to do.
+    /// TiKV locked the keys: nothing for the retry layers to do.
     Clean(kvrpcpb::PessimisticLockResponse, PessimisticLockShard),
     /// Sent, and answered with something the retry layers handle (a region
     /// or key error, a transport error). Boxed: rare, and several times the
@@ -6526,11 +6526,9 @@ impl<PdC: PdClient> Transaction<PdC> {
                 kvrpcpb::PessimisticLockRequest,
             >::new()))
         });
-        // client-go `handleSingleBatch`: the first send of a one-key lock
-        // goes out as built ([`send_pessimistic_lock_first`]).
-        let first_pass = request.mutations.len() == 1
-            && located.is_some()
-            && decorated_requests.is_none()
+        // client-go `handleSingleBatch`: the first send of a lock that one
+        // region holds goes out as built ([`send_pessimistic_lock_first`]).
+        let first_pass = located.is_some()
             && crate::trace::current_client_span_context().is_none()
             && !killed_before_send(&self.commit_settings.variables)
             && source_retry_owner
@@ -6543,6 +6541,15 @@ impl<PdC: PdClient> Transaction<PdC> {
         // three quarters of it, copied whole at each enclosing layer).
         // `answered` is made after the send, so it takes no room beside it.
         let answered = if first_pass {
+            if decorated_requests.is_some() {
+                // The whole request is this send's shard. A later pass tags
+                // each of its own shards again.
+                apply_pessimistic_lock_resource_tag(
+                    request,
+                    &resource_group_tag,
+                    resource_group_tagger.as_ref(),
+                );
+            }
             let mut plan = self.pessimistic_lock_plan(
                 std::mem::take(request),
                 &timing,
@@ -7017,7 +7024,10 @@ impl<PdC: PdClient> Transaction<PdC> {
             });
             None
         } else {
-            self.locate_primary_lock_batch(&request, &primary_lock)?
+            let (primary_batch, only_region) =
+                self.locate_primary_lock_batch(&request, &primary_lock)?;
+            located = only_region;
+            primary_batch
         };
 
         if assigned_primary {
@@ -7211,19 +7221,19 @@ impl<PdC: PdClient> Transaction<PdC> {
         Ok(output.pairs)
     }
 
-    /// The regions a lock request of several keys covers: the mutations of the
+    /// The batches a lock request of several keys covers: the mutations of the
     /// one holding `primary_lock` when there is more than one, for
-    /// [`Self::lock_primary_batch_first`].
+    /// [`Self::lock_primary_batch_first`]; the region when there is only one.
     #[inline(never)]
     fn locate_primary_lock_batch(
         &self,
         request: &kvrpcpb::PessimisticLockRequest,
         primary_lock: &Key,
-    ) -> Result<Option<Vec<kvrpcpb::Mutation>>> {
+    ) -> Result<(Option<Vec<kvrpcpb::Mutation>>, Option<crate::region::RegionWithLeader>)> {
         // Locate first so the batch containing the primary can complete before
         // any secondary batch starts. This is the ordering contract enforced by
         // client-go's `doActionOnGroupMutations` for pessimistic locks.
-        let located_shards = request
+        let mut located_shards = request
             .clone()
             .take_shards_blocking(&self.store.rpc)
             .into_iter()
@@ -7240,16 +7250,16 @@ impl<PdC: PdClient> Transaction<PdC> {
                 details.lock().unwrap().region_num = regions.len() as i32;
             }
         });
-        Ok((located_shards.len() > 1)
-            .then(|| {
-                located_shards.iter().find_map(|((mutations, _), _)| {
-                    mutations
-                        .iter()
-                        .any(|mutation| mutation.key == <&[u8]>::from(primary_lock))
-                        .then(|| mutations.clone())
-                })
-            })
-            .flatten())
+        if located_shards.len() <= 1 {
+            return Ok((None, located_shards.pop().map(|(_, region)| region)));
+        }
+        let primary_batch = located_shards.into_iter().find_map(|((mutations, _), _)| {
+            mutations
+                .iter()
+                .any(|mutation| mutation.key == <&[u8]>::from(primary_lock))
+                .then_some(mutations)
+        });
+        Ok((primary_batch, None))
     }
 
     /// client-go `doActionOnGroupMutations` for a pessimistic lock over several

@@ -5935,7 +5935,7 @@ index d099e95cac..ee91074455 100644
      pub fn inner(&self) -> &crate::UnionStore<PdC> {
          &self.store
 diff --git a/src/transaction/transaction.rs b/src/transaction/transaction.rs
-index 9d66f0e7b2..b5e23cda5a 100644
+index 9d66f0e7b2..74f49fbfd2 100644
 --- a/src/transaction/transaction.rs
 +++ b/src/transaction/transaction.rs
 @@ -22,6 +22,7 @@ use crate::kv::{
@@ -5973,6 +5973,22 @@ index 9d66f0e7b2..b5e23cda5a 100644
          }
      }
  }
+@@ -1254,13 +1259,13 @@ fn statement_trace_context_of(
+     Some(context)
+ }
+
+-/// The shard a one-key pessimistic lock is sent with: its mutations and
++/// The shard a one-region pessimistic lock is sent with: its mutations and
+ /// wake-up mode.
+ type PessimisticLockShard = (Vec<kvrpcpb::Mutation>, i32);
+
+ /// What [`send_pessimistic_lock_first`] made of a lock request.
+ enum FirstLock {
+-    /// TiKV locked the key: nothing for the retry layers to do.
++    /// TiKV locked the keys: nothing for the retry layers to do.
+     Clean(kvrpcpb::PessimisticLockResponse, PessimisticLockShard),
+     /// Sent, and answered with something the retry layers handle (a region
+     /// or key error, a transport error). Boxed: rare, and several times the
 @@ -1415,6 +1420,9 @@ impl crate::interceptor::RpcInterceptor for PrimaryCommitAmbiguity {
      }
  }
@@ -6047,7 +6063,101 @@ index 9d66f0e7b2..b5e23cda5a 100644
      pub fn set_pessimistic(&mut self, pessimistic: bool) {
          if self.is_pipelined() {
              panic!("can not set a txn with pipelined memdb to pessimistic mode");
-@@ -9107,7 +9149,14 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -6484,11 +6526,9 @@ impl<PdC: PdClient> Transaction<PdC> {
+                 kvrpcpb::PessimisticLockRequest,
+             >::new()))
+         });
+-        // client-go `handleSingleBatch`: the first send of a one-key lock
+-        // goes out as built ([`send_pessimistic_lock_first`]).
+-        let first_pass = request.mutations.len() == 1
+-            && located.is_some()
+-            && decorated_requests.is_none()
++        // client-go `handleSingleBatch`: the first send of a lock that one
++        // region holds goes out as built ([`send_pessimistic_lock_first`]).
++        let first_pass = located.is_some()
+             && crate::trace::current_client_span_context().is_none()
+             && !killed_before_send(&self.commit_settings.variables)
+             && source_retry_owner
+@@ -6501,6 +6541,15 @@ impl<PdC: PdClient> Transaction<PdC> {
+         // three quarters of it, copied whole at each enclosing layer).
+         // `answered` is made after the send, so it takes no room beside it.
+         let answered = if first_pass {
++            if decorated_requests.is_some() {
++                // The whole request is this send's shard. A later pass tags
++                // each of its own shards again.
++                apply_pessimistic_lock_resource_tag(
++                    request,
++                    &resource_group_tag,
++                    resource_group_tagger.as_ref(),
++                );
++            }
+             let mut plan = self.pessimistic_lock_plan(
+                 std::mem::take(request),
+                 &timing,
+@@ -6975,7 +7024,10 @@ impl<PdC: PdClient> Transaction<PdC> {
+             });
+             None
+         } else {
+-            self.locate_primary_lock_batch(&request, &primary_lock)?
++            let (primary_batch, only_region) =
++                self.locate_primary_lock_batch(&request, &primary_lock)?;
++            located = only_region;
++            primary_batch
+         };
+
+         if assigned_primary {
+@@ -7169,19 +7221,19 @@ impl<PdC: PdClient> Transaction<PdC> {
+         Ok(output.pairs)
+     }
+
+-    /// The regions a lock request of several keys covers: the mutations of the
++    /// The batches a lock request of several keys covers: the mutations of the
+     /// one holding `primary_lock` when there is more than one, for
+-    /// [`Self::lock_primary_batch_first`].
++    /// [`Self::lock_primary_batch_first`]; the region when there is only one.
+     #[inline(never)]
+     fn locate_primary_lock_batch(
+         &self,
+         request: &kvrpcpb::PessimisticLockRequest,
+         primary_lock: &Key,
+-    ) -> Result<Option<Vec<kvrpcpb::Mutation>>> {
++    ) -> Result<(Option<Vec<kvrpcpb::Mutation>>, Option<crate::region::RegionWithLeader>)> {
+         // Locate first so the batch containing the primary can complete before
+         // any secondary batch starts. This is the ordering contract enforced by
+         // client-go's `doActionOnGroupMutations` for pessimistic locks.
+-        let located_shards = request
++        let mut located_shards = request
+             .clone()
+             .take_shards_blocking(&self.store.rpc)
+             .into_iter()
+@@ -7198,16 +7250,16 @@ impl<PdC: PdClient> Transaction<PdC> {
+                 details.lock().unwrap().region_num = regions.len() as i32;
+             }
+         });
+-        Ok((located_shards.len() > 1)
+-            .then(|| {
+-                located_shards.iter().find_map(|((mutations, _), _)| {
+-                    mutations
+-                        .iter()
+-                        .any(|mutation| mutation.key == <&[u8]>::from(primary_lock))
+-                        .then(|| mutations.clone())
+-                })
+-            })
+-            .flatten())
++        if located_shards.len() <= 1 {
++            return Ok((None, located_shards.pop().map(|(_, region)| region)));
++        }
++        let primary_batch = located_shards.into_iter().find_map(|((mutations, _), _)| {
++            mutations
++                .iter()
++                .any(|mutation| mutation.key == <&[u8]>::from(primary_lock))
++                .then_some(mutations)
++        });
++        Ok((primary_batch, None))
+     }
+
+     /// client-go `doActionOnGroupMutations` for a pessimistic lock over several
+@@ -9107,7 +9159,14 @@ impl<PdC: PdClient> Committer<PdC> {
              handler.handle_signal()?;
          }
 
@@ -6062,7 +6172,7 @@ index 9d66f0e7b2..b5e23cda5a 100644
              self.options.async_commit = false;
              self.options.try_one_pc = false;
              return self.execute_pipelined_commit_blocking();
-@@ -10017,6 +10066,9 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -10017,6 +10076,9 @@ impl<PdC: PdClient> Committer<PdC> {
      }
 
      fn should_use_txn_file(&self) -> bool {
@@ -6072,7 +6182,7 @@ index 9d66f0e7b2..b5e23cda5a 100644
          if self.settings.txn_file_disabled
              || self.settings.variables.disable_txn_file
              || self.settings.binlog.is_some()
-@@ -11222,6 +11274,75 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11222,6 +11284,75 @@ impl<PdC: PdClient> Committer<PdC> {
          result
      }
 
@@ -6148,7 +6258,7 @@ index 9d66f0e7b2..b5e23cda5a 100644
      /// [`Self::prewrite_with_retry_owner`] on the caller's goroutine (Part F): the same steps,
      /// with the commit chain's own calls synchronous and every other wait
      /// parking the goroutine.
-@@ -11245,6 +11366,189 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11245,6 +11376,189 @@ impl<PdC: PdClient> Committer<PdC> {
          if self.settings.session_id > 0 && crate::util::eval_failpoint_blocking("twoPCShortLockTTL", crate::util::FailpointValue).ok().flatten().is_some() {
              lock_ttl = 1;
          }
@@ -6338,7 +6448,7 @@ index 9d66f0e7b2..b5e23cda5a 100644
          let pessimistic_for_update_ts = match &self.options.kind {
              TransactionKind::Pessimistic(for_update_ts)
                  if for_update_ts.version() == 0 && self.has_any_constraint_check_keys() =>
-@@ -12366,7 +12670,10 @@ mod tests {
+@@ -12366,7 +12680,10 @@ mod tests {
      use super::TxnFileAction;
      use super::WriteAccessLevel;
      use super::DEFAULT_SNAPSHOT_SCAN_BATCH_SIZE;
@@ -6349,7 +6459,7 @@ index 9d66f0e7b2..b5e23cda5a 100644
      use crate::transaction::txn_file::{ChunkBatch, TxnChunkRange, TxnChunkSlice};
      use crate::transaction::unionstore::PipelinedError;
      use crate::transaction::ResolveLocksContext;
-@@ -14291,6 +14598,427 @@ mod tests {
+@@ -14291,6 +14608,427 @@ mod tests {
          assert!(matches!(error, Error::UndeterminedError(_)));
      }
 
@@ -6777,7 +6887,7 @@ index 9d66f0e7b2..b5e23cda5a 100644
      /// client-go `prewriteCancelled`: a batch that failed for good cancels
      /// the others, whose lost answers, before or after, leave nothing
      /// unknown. Its own lost answer does.
-@@ -23514,6 +24242,46 @@ mod tests {
+@@ -23514,6 +24252,46 @@ mod tests {
          restore();
      }
 
