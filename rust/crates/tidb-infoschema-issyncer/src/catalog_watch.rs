@@ -154,7 +154,33 @@ pub struct InfoCache {
     row_ids: RwLock<Option<Arc<dyn tidb_table::table_from_meta::TableAutoIds>>>,
     /// The installed [`PublishHook`].
     publish_hook: RwLock<Option<PublishHook>>,
+    /// The V2 readers of recent snapshot reads ([`Self::get_by_snapshot_ts`]),
+    /// the newest last.
+    snapshot_readers: Mutex<Vec<SnapshotReader>>,
 }
+
+/// A V2 image read at [`Self::ts`], shared by the snapshot reads of one
+/// second.
+struct SnapshotReader {
+    /// The cached image the reader was made of.
+    of: Arc<SessionExtendedInfoSchema>,
+    ts: u64,
+    reader: Arc<SessionExtendedInfoSchema>,
+}
+
+/// How many [`SnapshotReader`]s are kept: sessions reading at different
+/// stalenesses each use one.
+const SNAPSHOT_READERS: usize = 8;
+
+/// The physical span one [`SnapshotReader`] serves.
+const SNAPSHOT_READER_MS: u64 = 1000;
+
+/// Only reads this recent share a reader: its timestamp is up to a second
+/// older than the read's, which must not reach behind the GC safe point.
+const SNAPSHOT_READER_RECENT_MS: u64 = 5 * 60 * 1000;
+
+/// A timestamp's physical part starts at this bit.
+const PHYSICAL_SHIFT: u32 = 18;
 
 impl std::fmt::Debug for InfoCache {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -190,6 +216,7 @@ impl InfoCache {
             loading: Mutex::new(()),
             row_ids: RwLock::new(None),
             publish_hook: RwLock::new(None),
+            snapshot_readers: Mutex::new(Vec::new()),
         }
     }
 
@@ -291,13 +318,41 @@ impl InfoCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_by_snapshot_ts(ts)?;
-        if schema.is_v2() {
+        Some(if schema.is_v2() { self.snapshot_reader(schema, ts) } else { schema })
+    }
+
+    /// `schema` read at `ts` (Go `CloneAndUpdateTS`).
+    ///
+    /// Every `tidb_read_staleness` statement has a timestamp of its own, and
+    /// a new reader starts without the planner's view and the tables it
+    /// converted. The cache answers one version for every timestamp from the
+    /// version's commit to the next version's, and the schema is the same at
+    /// all of them, so the reads of one second share a reader placed at its
+    /// start (or at the version's commit, when that is later).
+    fn snapshot_reader(&self, schema: Arc<SessionExtendedInfoSchema>, ts: u64) -> Arc<SessionExtendedInfoSchema> {
+        let read_at = |ts| {
             let mut reader = (*schema).clone();
             reader.set_schema_ts(ts);
-            Some(Arc::new(reader))
-        } else {
-            Some(schema)
+            Arc::new(reader)
+        };
+        let physical = ts >> PHYSICAL_SHIFT;
+        let latest = self.published.load().schema_ts() >> PHYSICAL_SHIFT;
+        let committed = schema.schema_commit_ts();
+        if committed == 0 || committed > ts || physical.saturating_add(SNAPSHOT_READER_RECENT_MS) < latest {
+            return read_at(ts);
         }
+        let second = physical - physical % SNAPSHOT_READER_MS;
+        let shared_ts = (second << PHYSICAL_SHIFT).max(committed);
+        let mut readers = self.snapshot_readers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(found) = readers.iter().rev().find(|held| held.ts == shared_ts && Arc::ptr_eq(&held.of, &schema)) {
+            return Arc::clone(&found.reader);
+        }
+        let reader = read_at(shared_ts);
+        if readers.len() == SNAPSHOT_READERS {
+            readers.remove(0);
+        }
+        readers.push(SnapshotReader { of: schema, ts: shared_ts, reader: Arc::clone(&reader) });
+        reader
     }
 
     /// An adapter over the historical cache's `insert_empty_schema_version`.
@@ -1170,6 +1225,22 @@ mod tests {
         let historic = cache.get_by_snapshot_ts(70).unwrap();
         assert_eq!(historic.schema_ts(), 70);
         assert_eq!(cache.get_latest().schema_ts(), newer);
+
+        // Reads of one second share a reader, never one placed after the
+        // read or before the version's commit.
+        let second = (newer >> 18) / 1000 * 1000;
+        let at = |ms: u64| cache.get_by_snapshot_ts((second + ms) << 18 | 5).unwrap();
+        let (first, same, next) = (at(1), at(999), at(1000));
+        assert!(Arc::ptr_eq(&first, &same));
+        assert_eq!(first.schema_ts(), second << 18);
+        assert!(Arc::ptr_eq(&first.planner_schema_view(), &(*same).clone().planner_schema_view()));
+        assert!(!Arc::ptr_eq(&first, &next));
+        // An old read keeps its own timestamp.
+        let old_ts = ((second - 3_600_000) << 18) | 5;
+        assert_eq!(cache.get_by_snapshot_ts(old_ts).unwrap().schema_ts(), old_ts);
+        // A republished image is not served from the earlier one's reader.
+        cache.refresh_snapshot_ts(newer + 1);
+        assert!(!Arc::ptr_eq(&first, &at(1)));
     }
 
     /// Go `Loader.LoadWithTS` preloads the masking policies before
