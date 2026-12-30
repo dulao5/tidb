@@ -1021,7 +1021,7 @@ impl<'a> Builder<'a> {
         let Some(ft) = scalar.args[0].static_type().cloned() else {
             return (get_full_range(), has_null);
         };
-        let mut range_points = Points::with_capacity((scalar.args.len() - 1) * 2);
+        let mut values: Vec<Datum> = Vec::with_capacity(scalar.args.len() - 1);
         for e in &scalar.args[1..] {
             let Expression::Constant(_) = e else {
                 self.err = Some(PointBuilderError::Unsupported(format!(
@@ -1099,45 +1099,35 @@ impl<'a> Builder<'a> {
                     dt = Datum::String(tidb_datatype::StringDatum::new(bytes, ft.collation()));
                 }
             }
-            range_points.push(Point {
-                value: dt.clone(),
-                start: true,
-                ..Point::default()
-            });
-            range_points.push(Point {
-                value: dt,
-                ..Point::default()
-            });
+            values.push(dt);
         }
+        // Go sorts both points of every value and then keeps one pair of each
+        // run of equal ones. A value's two points are equal but for their
+        // flags, so sorting the values and pairing the distinct ones gives
+        // the same points for half the elements and fewer comparisons.
         let collator = ft.collation();
         let mut sort_err = None;
-        range_points.sort_by(|a, b| match range_point_cmp(a, b, collator) {
-            Ok(order) => order,
-            Err(error) => {
+        let mut order = |a: &Datum, b: &Datum| {
+            let compared = match (a, b) {
+                // Go `rangePointEnumCmp`: enums order by number.
+                (Datum::Enum(left, _), Datum::Enum(right, _)) => return left.value().cmp(&right.value()),
+                _ => a.compare(b, collator),
+            };
+            compared.unwrap_or_else(|error| {
                 sort_err = Some(error);
                 std::cmp::Ordering::Equal
-            }
-        });
+            })
+        };
+        values.sort_by(&mut order);
+        values.dedup_by(|next, kept| order(kept, next).is_eq());
         if let Some(error) = sort_err {
             self.err = Some(error.into());
         }
-        // Check and remove duplicates: Go's two-cursor sweep keeps the
-        // first point of each equal start/end run.
-        let mut cur_pos = 0;
-        let mut front_pos = 0;
-        while front_pos < range_points.len() {
-            if range_points[cur_pos].start == range_points[front_pos].start {
-                front_pos += 1;
-            } else {
-                cur_pos += 1;
-                range_points.swap(cur_pos, front_pos);
-                front_pos += 1;
-            }
+        let mut range_points = Points::with_capacity(values.len() * 2);
+        for value in values {
+            range_points.push(Point { value: value.clone(), start: true, ..Point::default() });
+            range_points.push(Point { value, ..Point::default() });
         }
-        if cur_pos > 0 {
-            cur_pos += 1;
-        }
-        range_points.truncate(cur_pos);
         cut_prefix_for_points(&mut range_points, prefix_len, &ft);
         if convert_to_sort_key {
             if let Err(error) =
