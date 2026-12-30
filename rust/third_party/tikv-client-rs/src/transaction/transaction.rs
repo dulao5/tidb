@@ -22,6 +22,7 @@ use crate::kv::{
     FlagsOp, GetOption, KeyFlags, LockContext, ReplicaReadAdjuster, ReplicaReadConfig,
     ReturnedValue, ValueEntry, Variables, LOCK_ALWAYS_WAIT, LOCK_NO_WAIT,
 };
+use crate::local::LocalDirectPrewriteOutcome;
 use crate::oracle::ReadTimestampValidator;
 use crate::pd::PdClient;
 use crate::pd::PdRpcClient;
@@ -55,7 +56,7 @@ use crate::retry::{
     RetryBackoffer, BO_COMMIT_TS_LAG, BO_PD_RPC, BO_REGION_MISS, BO_TIKV_RPC, BO_TXN_LOCK,
 };
 use crate::store::Request as StoreRequest;
-use crate::tikv::MAX_WRITE_EXECUTION_TIME;
+use crate::tikv::{MAX_WRITE_EXECUTION_TIME, READ_TIMEOUT_SHORT};
 use crate::timestamp::TimestampExt;
 use crate::transaction::buffer::{
     memdb_key_bounds, proto_mutations_from_memdb, Buffer, COMMIT_MUTATION_FLAG_CONSTRAINT_CHECK,
@@ -1418,6 +1419,9 @@ impl crate::interceptor::RpcInterceptor for PrimaryCommitAmbiguity {
         result
     }
 }
+
+/// How often a commit waiting for the local store checks whether to give up.
+const DIRECT_PREWRITE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 /// client-go `Backoffer.CheckKilled`, as `KVSnapshot.get`'s first pass
 /// reads it before its send: the query's kill flag, or its
@@ -11270,6 +11274,75 @@ impl<PdC: PdClient> Committer<PdC> {
         result
     }
 
+    /// What the prewrite RPC of these mutations would be charged for: the
+    /// secondaries too, which only async commit sends.
+    fn direct_prewrite_write_bytes(&self, keyspace_id: Option<u32>) -> u64 {
+        let primary = self
+            .primary_key
+            .as_ref()
+            .map_or(&[][..], |primary| <&[u8]>::from(primary));
+        let secondaries = self.mutations.iter().filter(|mutation| {
+            self.options.async_commit
+                && mutation.key.as_slice() != primary
+                && mutation.op != kvrpcpb::Op::CheckNotExists as i32
+        });
+        crate::resource_control::prewrite_write_bytes(
+            keyspace_id,
+            &self.mutations,
+            primary,
+            secondaries.map(|mutation| mutation.key.as_slice()),
+        )
+    }
+
+    /// Waits for the answer of a prewrite the local store has already been
+    /// handed. As for the prewrite RPC, its timeout, the goroutine's RPC
+    /// deadline and a cancelled context end the wait. A kill ends it too:
+    /// without a quorum the local apply may never answer, so there is no
+    /// attempt after which the kill would be seen.
+    ///
+    /// Giving up abandons the answer, not the proposal, which may still
+    /// commit. It is therefore a [`LocalDirectPrewriteOutcome::WriteError`],
+    /// an undetermined result, and never a reason to send the write again.
+    async fn wait_direct_prewrite(
+        &self,
+        mut answer: crate::local::LocalBoxFuture<Result<LocalDirectPrewriteOutcome>>,
+        timeout: Duration,
+    ) -> Result<LocalDirectPrewriteOutcome> {
+        let started = crate::util::monotonic::Instant::now();
+        let ctx = crate::context::Context::from_scopes();
+        let rpc_deadline = crate::go::rpc_deadline();
+        loop {
+            let next_check =
+                crate::util::monotonic::Instant::now() + DIRECT_PREWRITE_CHECK_INTERVAL;
+            let answered = async {
+                tokio::select! {
+                    biased;
+                    answer = &mut answer => Some(answer),
+                    () = ctx.done() => None,
+                }
+            };
+            if let Some(Some(answer)) =
+                crate::go::timer::timeout_at(next_check, answered).await
+            {
+                return answer;
+            }
+            let reason = if started.elapsed() >= timeout {
+                "timed out"
+            } else if rpc_deadline.is_some_and(|at| std::time::Instant::now() >= at) {
+                "exceeded the caller's deadline"
+            } else if ctx.err().is_some() {
+                "was cancelled"
+            } else if killed_before_send(&self.settings.variables) {
+                "was killed"
+            } else {
+                continue;
+            };
+            return Ok(LocalDirectPrewriteOutcome::WriteError(format!(
+                "the wait for the local 1PC prewrite {reason} after it was submitted"
+            )));
+        }
+    }
+
     /// [`Self::prewrite_with_retry_owner`] on the caller's goroutine (Part F): the same steps,
     /// with the commit chain's own calls synchronous and every other wait
     /// parking the goroutine.
@@ -11314,7 +11387,10 @@ impl<PdC: PdClient> Committer<PdC> {
             && self.settings.resource_group_tag.is_none()
             && self.settings.commit_timestamp_upper_bound.is_none()
             && self.settings.disk_full_option == kvrpcpb::DiskFullOpt::NotAllowedOnFull
-            && self.settings.transaction_source == 0;
+            && self.settings.transaction_source == 0
+            // Killed before the store is handed anything: the RPC path
+            // reports that, and the result is not undetermined.
+            && !killed_before_send(&self.settings.variables);
         if direct_local_eligible {
             if let Some(reg) = crate::local::active_local_backend().filter(|reg| {
                 self.settings.resource_group_tagger.is_none()
@@ -11322,10 +11398,16 @@ impl<PdC: PdClient> Committer<PdC> {
             }) {
                 let key_slices: Vec<&[u8]> =
                     self.mutations.iter().map(|m| m.key.as_slice()).collect();
-                if let Some(region) = self
+                let rg_name = self.resource_group_name.as_deref().unwrap_or("");
+                let req_source = self.settings.request_source.context_value();
+                let direct = self
                     .rpc
                     .try_get_cached_local_leader_for_keys(&key_slices, reg.store_id())
-                {
+                    .and_then(|region| {
+                        let charge = crate::resource_control::admit_direct(rg_name, &req_source)?;
+                        Some((region, charge))
+                    });
+                if let Some((region, charge)) = direct {
                     let started = Instant::now();
                     let (has_keyspace_id, keyspace_id) = match self.keyspace {
                         Keyspace::Enable { keyspace_id } => (true, keyspace_id),
@@ -11337,8 +11419,6 @@ impl<PdC: PdClient> Committer<PdC> {
                         0,
                         self.min_commit_ts.get(),
                     );
-                    let req_source = self.settings.request_source.context_value();
-                    let rg_name = self.resource_group_name.as_deref().unwrap_or("");
                     let direct_req = crate::local::LocalDirectPrewriteReq {
                         region: &region,
                         cluster_id: 0,
@@ -11357,17 +11437,48 @@ impl<PdC: PdClient> Committer<PdC> {
                         keyspace_id,
                         has_keyspace_id,
                         sync_log: self.settings.force_sync_log,
-                        max_execution_duration_ms: 0,
+                        max_execution_duration_ms: MAX_WRITE_EXECUTION_TIME.as_millis() as u64,
                         request_source: &req_source,
                         resource_group_name: rg_name,
                     };
-                    match crate::go::block_on(reg.backend().try_direct_prewrite_one_pc(direct_req))
-                    {
+                    let answer = reg.backend().try_direct_prewrite_one_pc(direct_req);
+                    let outcome =
+                        crate::go::block_on(self.wait_direct_prewrite(answer, READ_TIMEOUT_SHORT));
+                    // An error is the store's refusal, before it proposed.
+                    if !matches!(outcome, Ok(LocalDirectPrewriteOutcome::Fallback) | Err(_)) {
+                        let request = || {
+                            let (replica_number, access_location) =
+                                self.rpc.local_replica_route(&region);
+                            let mut request = crate::ResourceControlRequestInfo::new(
+                                Some(self.direct_prewrite_write_bytes(
+                                    has_keyspace_id.then_some(keyspace_id),
+                                )),
+                                region.peer_store_id,
+                                replica_number,
+                                false,
+                            );
+                            request.access_location = access_location;
+                            request
+                        };
+                        let trace_context = crate::trace::current_trace_context();
+                        let ru_details = self
+                            .ru_details
+                            .as_ref()
+                            .or_else(|| crate::util::ru_details_from_context(&trace_context));
+                        charge.settle(request, Default::default(), ru_details);
+                    }
+                    match outcome {
                         Ok(crate::local::LocalDirectPrewriteOutcome::Committed {
                             one_pc_commit_ts,
                         }) => {
                             let elapsed = started.elapsed();
                             crate::stats::record_local_request_ok("Prewrite", elapsed);
+                            self.detail.lock().unwrap().merge_prewrite_request_details(
+                                elapsed,
+                                region.region_id,
+                                reg.backend().store_addr(),
+                                None,
+                            );
                             reg.maybe_poll_health_feedback(false, |fb| {
                                 self.rpc.record_local_health_feedback(fb);
                             });
@@ -12559,7 +12670,10 @@ mod tests {
     use super::TxnFileAction;
     use super::WriteAccessLevel;
     use super::DEFAULT_SNAPSHOT_SCAN_BATCH_SIZE;
+    use super::DIRECT_PREWRITE_CHECK_INTERVAL;
     use super::MAX_TTL;
+    use crate::local::LocalDirectPrewriteOutcome;
+    use crate::tikv::READ_TIMEOUT_SHORT;
     use crate::transaction::txn_file::{ChunkBatch, TxnChunkRange, TxnChunkSlice};
     use crate::transaction::unionstore::PipelinedError;
     use crate::transaction::ResolveLocksContext;
@@ -14482,6 +14596,427 @@ mod tests {
         let error = committer.prewrite().await.unwrap_err();
         assert!(committer.undetermined);
         assert!(matches!(error, Error::UndeterminedError(_)));
+    }
+
+    /// A local store that takes every 1PC prewrite and, like one without a
+    /// quorum, never answers.
+    struct SilentLocalBackend(Arc<AtomicUsize>);
+
+    impl crate::local::LocalBackend for SilentLocalBackend {
+        fn store_id(&self) -> u64 {
+            41
+        }
+
+        fn store_addr(&self) -> &str {
+            ""
+        }
+
+        fn try_direct_prewrite_one_pc(
+            &self,
+            request: crate::local::LocalDirectPrewriteReq<'_>,
+        ) -> crate::local::LocalBoxFuture<crate::Result<LocalDirectPrewriteOutcome>> {
+            assert_eq!(
+                request.max_execution_duration_ms, 20_000,
+                "the RPC's own limit"
+            );
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(std::future::pending())
+        }
+
+        fn call_batch_cmd_bytes(
+            &self,
+            _: Vec<u8>,
+        ) -> Option<crate::local::LocalBoxFuture<crate::Result<Vec<u8>>>> {
+            None
+        }
+    }
+
+    /// The default variables share one kill flag among all tests.
+    fn own_kill_flag() -> CommitSettings {
+        let mut settings = CommitSettings::default();
+        settings.variables = Arc::new(crate::kv::Variables::new(Arc::default()));
+        settings
+    }
+
+    fn local_one_pc_committer(settings: CommitSettings) -> Committer<MockPdClient> {
+        let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(|_| {
+            panic!("a prewrite the local store took is never sent again")
+        })));
+        rpc.set_cached_local_leader(41);
+        source_test_committer(
+            rpc,
+            Some(Key::from(b"k".to_vec())),
+            vec![source_test_mutation("k", kvrpcpb::Op::Put)],
+            TransactionOptions::new_optimistic().try_one_pc(),
+            settings,
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn a_silent_local_one_pc_is_undetermined_once_killed_or_past_the_deadline() {
+        let submitted = Arc::new(AtomicUsize::new(0));
+        let backend: Arc<dyn crate::local::LocalBackend> =
+            Arc::new(SilentLocalBackend(Arc::clone(&submitted)));
+        crate::local::register_local_backend(Arc::clone(&backend));
+
+        // KILL while the commit waits.
+        let settings = own_kill_flag();
+        let killed = Arc::clone(&settings.variables.killed);
+        let mut committer = local_one_pc_committer(settings);
+        let started = Instant::now();
+        let kill = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            killed.store(1, Ordering::SeqCst);
+        });
+        let error = committer.prewrite().await.unwrap_err();
+        kill.join().unwrap();
+        assert!(matches!(error, Error::UndeterminedError(_)), "{error:?}");
+        assert!(committer.undetermined);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(submitted.load(Ordering::SeqCst), 1);
+
+        // The caller's RPC deadline.
+        let mut committer = local_one_pc_committer(own_kill_flag());
+        let deadline = Instant::now() + Duration::from_millis(150);
+        let error = crate::go::run_sync(|| {
+            crate::go::with_rpc_deadline_blocking(deadline, || {
+                committer.prewrite_with_bo_blocking(&crate::trace::BoSpanSlot::from_current(), None)
+            })
+        })
+        .unwrap_err();
+        assert!(matches!(error, Error::UndeterminedError(_)), "{error:?}");
+        assert!(committer.undetermined);
+        assert_eq!(submitted.load(Ordering::SeqCst), 2);
+
+        // Killed before the commit: nothing is submitted.
+        let settings = own_kill_flag();
+        settings.variables.killed.store(1, Ordering::SeqCst);
+        let mut committer = local_one_pc_committer(settings);
+        let error = committer.prewrite().await.unwrap_err();
+        assert!(!matches!(error, Error::UndeterminedError(_)), "{error:?}");
+        assert!(!committer.undetermined);
+        assert_eq!(submitted.load(Ordering::SeqCst), 2);
+
+        crate::local::unregister_local_backend_if(&backend);
+    }
+
+    /// One group that never waits and one that may, and what each request
+    /// was charged as.
+    struct LocalChargeController(Arc<Mutex<Vec<(&'static str, ResourceControlRequestInfo)>>>);
+
+    #[async_trait::async_trait]
+    impl ResourceGroupController for LocalChargeController {
+        async fn on_request_wait(
+            &self,
+            _: &str,
+            request: ResourceControlRequestInfo,
+        ) -> crate::Result<RequestWaitResult> {
+            self.0.lock().unwrap().push(("admitted", request));
+            Ok(RequestWaitResult::default())
+        }
+
+        fn on_response_wait(
+            &self,
+            _: &str,
+            _: ResourceControlRequestInfo,
+            _: crate::ResourceControlResponseInfo,
+        ) -> crate::Result<ResponseWaitResult> {
+            Ok(ResponseWaitResult::default())
+        }
+
+        fn grants_without_wait(&self, name: &str) -> bool {
+            name == "unlimited"
+        }
+
+        fn charge_served(
+            &self,
+            name: &str,
+            request: ResourceControlRequestInfo,
+            response: crate::ResourceControlResponseInfo,
+        ) -> crate::Result<resource_manager::Consumption> {
+            assert_eq!(name, "unlimited");
+            if !request.is_write() {
+                assert_eq!(response.read_bytes, 10);
+                assert_eq!(response.kv_cpu, Duration::from_nanos(20));
+            }
+            self.0.lock().unwrap().push(("served", request));
+            Ok(resource_manager::Consumption {
+                r_r_u: 2.0,
+                ..Default::default()
+            })
+        }
+    }
+
+    /// Serves or turns down every request, and counts them.
+    struct CountingLocalBackend {
+        serves: AtomicBool,
+        /// Refuses prewrites with an error instead of a fallback.
+        fails: AtomicBool,
+        requests: AtomicUsize,
+    }
+
+    impl crate::local::LocalBackend for CountingLocalBackend {
+        fn store_id(&self) -> u64 {
+            41
+        }
+
+        fn store_addr(&self) -> &str {
+            "local"
+        }
+
+        fn try_direct_get_fast(
+            &self,
+            _: crate::local::LocalDirectGetReq<'_>,
+        ) -> crate::local::LocalCallOutcome<crate::Result<crate::local::LocalDirectGetResp>>
+        {
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            if !self.serves.load(Ordering::SeqCst) {
+                return crate::local::LocalCallOutcome::Fallback;
+            }
+            crate::local::LocalCallOutcome::Handled(Ok(crate::local::LocalDirectGetResp {
+                value: Some(b"v".to_vec()),
+                commit_ts: 0,
+                total_rpc_wall_time_ns: 0,
+                process_wall_time_ns: 20,
+                wait_wall_time_ns: 0,
+                get_snapshot_nanos: 0,
+                total_versions: 1,
+                processed_versions: 1,
+                processed_versions_size: 10,
+            }))
+        }
+
+        fn try_direct_prewrite_one_pc(
+            &self,
+            _: crate::local::LocalDirectPrewriteReq<'_>,
+        ) -> crate::local::LocalBoxFuture<crate::Result<LocalDirectPrewriteOutcome>> {
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            if self.fails.load(Ordering::SeqCst) {
+                return Box::pin(async { Err(Error::StringError("refused".to_owned())) });
+            }
+            let outcome = if self.serves.load(Ordering::SeqCst) {
+                LocalDirectPrewriteOutcome::Committed {
+                    one_pc_commit_ts: 9,
+                }
+            } else {
+                LocalDirectPrewriteOutcome::Fallback
+            };
+            Box::pin(async { Ok(outcome) })
+        }
+
+        fn call_batch_cmd_bytes(
+            &self,
+            _: Vec<u8>,
+        ) -> Option<crate::local::LocalBoxFuture<crate::Result<Vec<u8>>>> {
+            None
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn local_requests_are_charged_to_their_group_and_wait_when_it_must() {
+        let _global_test_guard = GLOBAL_RESOURCE_CONTROL_TEST_LOCK.lock().unwrap();
+        let charges = Arc::new(Mutex::new(Vec::new()));
+        set_resource_control_interceptor(Arc::new(LocalChargeController(Arc::clone(&charges))));
+        enable_resource_control();
+        let backend = Arc::new(CountingLocalBackend {
+            serves: AtomicBool::new(true),
+            fails: AtomicBool::new(false),
+            requests: AtomicUsize::new(0),
+        });
+        let registered: Arc<dyn crate::local::LocalBackend> = backend.clone();
+        crate::local::register_local_backend(Arc::clone(&registered));
+
+        let rpcs = Arc::new(AtomicUsize::new(0));
+        let sent = Arc::clone(&rpcs);
+        let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |request: &dyn Any| {
+                sent.fetch_add(1, Ordering::SeqCst);
+                if request.is::<kvrpcpb::GetRequest>() {
+                    return Ok(Box::new(kvrpcpb::GetResponse::default()) as Box<dyn Any>);
+                }
+                assert!(request.is::<kvrpcpb::PrewriteRequest>());
+                Ok(Box::new(kvrpcpb::PrewriteResponse {
+                    one_pc_commit_ts: 9,
+                    ..Default::default()
+                }) as Box<dyn Any>)
+            },
+        )));
+        rpc.set_cached_local_leader(41);
+
+        // Every request of a group: how the store and the RPC path saw it,
+        // and what was charged.
+        let run = async |group: &str| {
+            backend.requests.store(0, Ordering::SeqCst);
+            rpcs.store(0, Ordering::SeqCst);
+            let ru_details = Arc::new(crate::RuDetails::new());
+            let mut reader = Transaction::new(
+                Timestamp::from_version(5),
+                Arc::clone(&rpc),
+                TransactionOptions::new_optimistic().read_only(),
+                Keyspace::Disable,
+            );
+            reader.set_resource_group_name(group);
+            reader.set_ru_details(Arc::clone(&ru_details));
+            reader.get("k".to_owned()).await.unwrap();
+
+            let mut committer = source_test_committer(
+                Arc::clone(&rpc),
+                Some(Key::from(b"k".to_vec())),
+                vec![
+                    source_test_mutation("k", kvrpcpb::Op::Put),
+                    source_test_mutation("k2", kvrpcpb::Op::Put),
+                ],
+                TransactionOptions::new_optimistic()
+                    .try_one_pc()
+                    .use_async_commit(),
+                own_kill_flag(),
+            );
+            committer.resource_group_name = Some(group.to_owned());
+            committer.prewrite().await.unwrap();
+            let charged: Vec<_> = std::mem::take(&mut *charges.lock().unwrap());
+            (
+                backend.requests.load(Ordering::SeqCst),
+                rpcs.load(Ordering::SeqCst),
+                charged
+                    .iter()
+                    .map(|(how, request)| (*how, request.write_bytes))
+                    .collect::<Vec<_>>(),
+                ru_details.read_ru(),
+            )
+        };
+
+        // Limited: both wait for tokens on the RPC path; the store is not asked.
+        let (asked, sent, limited, _) = run("limited").await;
+        assert_eq!((asked, sent), (0, 2));
+        assert!(
+            limited.iter().all(|(how, _)| *how == "admitted"),
+            "{limited:?}"
+        );
+        assert_eq!(limited.len(), 2);
+
+        // Unlimited: served, and charged for the same bytes.
+        let (asked, sent, served, read_ru) = run("unlimited").await;
+        assert_eq!((asked, sent), (2, 0));
+        assert!(served.iter().all(|(how, _)| *how == "served"), "{served:?}");
+        assert_eq!(
+            served.iter().map(|(_, bytes)| bytes).collect::<Vec<_>>(),
+            limited.iter().map(|(_, bytes)| bytes).collect::<Vec<_>>(),
+        );
+        assert_eq!(read_ru, 2.0);
+
+        // Turned down by the store: charged once, as the RPC it becomes.
+        backend.serves.store(false, Ordering::SeqCst);
+        let (asked, sent, fallen_back, _) = run("unlimited").await;
+        assert_eq!((asked, sent), (2, 2));
+        assert_eq!(fallen_back, limited);
+
+        // Refused before it was proposed: nothing was written, so nothing
+        // is charged.
+        backend.fails.store(true, Ordering::SeqCst);
+        let mut refused = source_test_committer(
+            Arc::clone(&rpc),
+            Some(Key::from(b"k".to_vec())),
+            vec![source_test_mutation("k", kvrpcpb::Op::Put)],
+            TransactionOptions::new_optimistic().try_one_pc(),
+            own_kill_flag(),
+        );
+        refused.resource_group_name = Some("unlimited".to_owned());
+        refused.prewrite().await.unwrap_err();
+        assert!(charges.lock().unwrap().is_empty());
+
+        assert!(crate::resource_group_grants_without_wait("unlimited"));
+        assert!(!crate::resource_group_grants_without_wait("limited"));
+        crate::local::unregister_local_backend_if(&registered);
+        disable_resource_control();
+        unset_resource_control_interceptor();
+        assert!(crate::resource_group_grants_without_wait("limited"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn a_local_point_get_reports_its_execution_details() {
+        let backend: Arc<dyn crate::local::LocalBackend> = Arc::new(CountingLocalBackend {
+            serves: AtomicBool::new(true),
+            fails: AtomicBool::new(false),
+            requests: AtomicUsize::new(0),
+        });
+        crate::local::register_local_backend(Arc::clone(&backend));
+        let rpc = Arc::new(MockPdClient::default());
+        rpc.set_cached_local_leader(41);
+        let stats = Arc::new(crate::SnapshotRuntimeStats::default());
+        let mut reader = Transaction::new(
+            Timestamp::from_version(5),
+            rpc,
+            TransactionOptions::new_optimistic().read_only(),
+            Keyspace::Disable,
+        );
+        reader.set_snapshot_runtime_stats(Some(Arc::clone(&stats)));
+        let exec_details = Arc::new(crate::util::ExecDetails::default());
+        reader.set_exec_details(Arc::clone(&exec_details));
+        assert_eq!(
+            reader.get("k".to_owned()).await.unwrap(),
+            Some(b"v".to_vec())
+        );
+        assert!(exec_details.snapshot().wait_kv_response_duration_ns > 0);
+
+        // The commit's slowest prewrite is the local one.
+        let mut committer = local_one_pc_committer(own_kill_flag());
+        committer.prewrite().await.unwrap();
+        let slowest = committer.detail.lock().unwrap().detail.slowest_prewrite.clone();
+        assert!(slowest.request_total_time > Duration::ZERO);
+        assert_eq!(slowest.store_address, "local");
+        crate::local::unregister_local_backend_if(&backend);
+
+        let shown = stats.to_string();
+        assert!(shown.contains("total_process_keys: 1"), "{shown}");
+        assert!(shown.contains("total_process_keys_size: 10"), "{shown}");
+        assert!(shown.contains("time_detail"), "{shown}");
+        assert!(stats.point_response_stats().scan_detail_complete());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_wait_for_a_local_prewrite_ends_at_its_timeout() {
+        let committer = local_one_pc_committer(own_kill_flag());
+        let outcome = committer
+            .wait_direct_prewrite(Box::pin(std::future::pending()), Duration::from_millis(150))
+            .await
+            .unwrap();
+        assert!(
+            matches!(&outcome, LocalDirectPrewriteOutcome::WriteError(message) if message.contains("timed out")),
+            "{outcome:?}"
+        );
+
+        // An answer past the first check, and one that is there at once even
+        // for a statement already killed.
+        let late = Box::pin(async {
+            tokio::time::sleep(DIRECT_PREWRITE_CHECK_INTERVAL * 3 / 2).await;
+            Ok(LocalDirectPrewriteOutcome::Committed {
+                one_pc_commit_ts: 7,
+            })
+        });
+        let outcome = committer
+            .wait_direct_prewrite(late, READ_TIMEOUT_SHORT)
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            LocalDirectPrewriteOutcome::Committed {
+                one_pc_commit_ts: 7
+            }
+        ));
+        committer
+            .settings
+            .variables
+            .killed
+            .store(1, Ordering::SeqCst);
+        let ready = Box::pin(async { Ok(LocalDirectPrewriteOutcome::Fallback) });
+        let outcome = committer
+            .wait_direct_prewrite(ready, Duration::ZERO)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, LocalDirectPrewriteOutcome::Fallback));
     }
 
     /// client-go `prewriteCancelled`: a batch that failed for good cancels
