@@ -577,6 +577,101 @@ fn read_staleness_is_clamped_by_the_stores_min_safe_ts() {
     );
 }
 
+/// Go `CalculateTsWithReadStaleness` computes `now + staleness` from the
+/// statement clock directly; the port did so through an internal SELECT
+/// (`NOW(6)`, read back by `UNIX_TIMESTAMP`). The direct computation gives
+/// the ts the SELECT did -- for a pinned `@@timestamp` in any zone, an
+/// `AS OF` statement's stale clock, the wall clock, every staleness and
+/// every position of the stores' min SafeTS -- and runs no SQL, also when a
+/// stale statement runs end to end.
+#[test]
+fn read_staleness_ts_is_computed_directly_as_the_internal_select_did() {
+    use crate::variables::SET_VALUE_SELECTS;
+    let selects = || SET_VALUE_SELECTS.with(std::cell::Cell::get);
+    let mut session = Session::new();
+    session.run("CREATE TABLE t (a INT PRIMARY KEY, b INT)").unwrap();
+    session.run("INSERT INTO t VALUES (1, 10)").unwrap();
+    let staleness = [-1_i64, -5, -100, -86_400];
+    let compare = |session: &mut Session, now_ms: Option<i64>| {
+        for seconds in staleness {
+            let at = |ms: i64| tikv_client::oracle::compose_ts(ms, 7);
+            let mut safes = vec![0, u64::MAX];
+            if let Some(now) = now_ms {
+                // Below, at the bound, inside, at now, above.
+                safes.extend([
+                    at(now - seconds.abs() * 1000 - 1),
+                    at(now - seconds.abs() * 1000),
+                    at(now - 400),
+                    at(now),
+                    at(now + 1),
+                ]);
+            }
+            for safe in safes {
+                session.set_min_safe_ts_provider(std::sync::Arc::new(move |_| safe));
+                let before = selects();
+                let direct = session.calculate_ts_with_read_staleness(seconds).unwrap();
+                assert_eq!(selects(), before, "the direct computation runs no SQL");
+                let via_sql = session.calculate_ts_with_read_staleness_via_sql(seconds).unwrap();
+                assert!(selects() > before, "the old computation ran its SELECTs");
+                assert_eq!(direct, via_sql, "staleness {seconds}s, min safe ts {safe}");
+                if let Some(now) = now_ms {
+                    let physical = tikv_client::oracle::extract_physical(direct);
+                    let low = now - seconds.abs() * 1000;
+                    let expected = if safe == u64::MAX {
+                        now
+                    } else {
+                        tikv_client::oracle::extract_physical(safe).clamp(low, now)
+                    };
+                    assert_eq!(physical, expected, "staleness {seconds}s, min safe ts {safe}");
+                    assert_eq!(direct & ((1 << 18) - 1), 0, "logical 0");
+                }
+            }
+        }
+    };
+    // A pinned clock, sub-millisecond digits truncated, in several zones.
+    for (timestamp, now_ms) in [
+        ("1767000000.123456", 1_767_000_000_123_i64),
+        ("1767000000.9999", 1_767_000_000_999),
+        ("1767000000", 1_767_000_000_000),
+        ("1593504000.5", 1_593_504_000_500),
+    ] {
+        for zone in ["'+00:00'", "'+09:00'", "'-07:30'", "'SYSTEM'"] {
+            session.run(&format!("SET time_zone = {zone}, timestamp = {timestamp}")).unwrap();
+            compare(&mut session, Some(now_ms));
+        }
+    }
+    // An `AS OF` statement's stale clock is the statement's clock.
+    session.stale_tso_now = Some(1_767_000_123.456);
+    compare(&mut session, Some(1_767_000_123_456));
+    session.stale_tso_now = None;
+    // The wall clock: within the calls' window (the two computations read
+    // it at different instants, so only the window is checked).
+    session.run("SET time_zone = '+00:00', timestamp = DEFAULT").unwrap();
+    let wall = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    session.set_min_safe_ts_provider(std::sync::Arc::new(|_| u64::MAX));
+    let before = wall();
+    let direct = tikv_client::oracle::extract_physical(session.calculate_ts_with_read_staleness(-5).unwrap());
+    assert!((before..=wall()).contains(&direct), "{before} <= {direct}");
+    session.set_min_safe_ts_provider(std::sync::Arc::new(|_| 0));
+    let before = wall();
+    let direct = tikv_client::oracle::extract_physical(session.calculate_ts_with_read_staleness(-5).unwrap());
+    assert!((before - 5000..=wall() - 5000).contains(&direct));
+
+    // End to end: a stale SELECT runs no internal SQL for its read ts.
+    session.run("SET @@tidb_read_staleness = -5").unwrap();
+    session.set_min_safe_ts_provider(std::sync::Arc::new(|_| u64::MAX));
+    session.run("SELECT b FROM t WHERE a = 1").unwrap();
+    let before = selects();
+    assert_eq!(
+        crate::tests_support::row_text(session.run("SELECT b FROM t WHERE a = 1")),
+        vec![vec!["10"]]
+    );
+    assert_eq!(selects(), before, "a stale statement runs no internal SELECT");
+    session.set_min_safe_ts_provider(std::sync::Arc::new(|_| 0));
+    assert_eq!(crate::tests_support::err_code(session.run("SELECT b FROM t")), 1146);
+    assert_eq!(selects(), before);
+}
+
 /// Go `GetStmtMinSafeTime`: `TIDB_BOUNDED_STALENESS` places its window at
 /// the stores' min SafeTS (`calAppropriateTime`), which the statement reads
 /// once (`StmtSafeTSCacheKey`) however often it evaluates the function.

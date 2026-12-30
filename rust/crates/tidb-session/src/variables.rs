@@ -669,6 +669,8 @@ impl Session {
         sql: &str,
         ctx: &tidb_sessionctx::StmtContext,
     ) -> Result<Vec<Vec<Datum>>, DriverError> {
+        #[cfg(test)]
+        SET_VALUE_SELECTS.with(|count| count.set(count.get() + 1));
         // The SELECT is restored or written by this tier, so it is UTF-8.
         self.with_catalog_retrieving(ctx, |catalog| {
             tidb_executor::run_select_on(sql, catalog, ctx)
@@ -1149,4 +1151,10 @@ fn dml_hints(dml: &DmlStmt) -> Option<&tidb_ast::HintList> {
         | DmlStmt::DistributeTable(_)
         | DmlStmt::Call(_) => None,
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The internal SELECTs [`Session::set_value_rows`] ran on this thread.
+    pub(crate) static SET_VALUE_SELECTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

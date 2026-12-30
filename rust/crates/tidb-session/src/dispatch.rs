@@ -3762,10 +3762,57 @@ impl Session {
         self.calculate_ts_with_read_staleness(seconds).map(Some)
     }
 
-    /// Go `CalculateTsWithReadStaleness`.
-    fn calculate_ts_with_read_staleness(&mut self, seconds: i64) -> Result<u64, DriverError> {
-        // Go `GetStmtTimestamp`, with no plan: the evaluation never warms the
-        // statement's transaction up.
+    /// Go `CalculateTsWithReadStaleness`
+    /// (pkg/sessiontxn/staleread/util.go): computed directly from the
+    /// statement clock, as Go does, with no internal SELECT -- evaluating
+    /// `NOW(6)` and converting it back through `UNIX_TIMESTAMP` planned and
+    /// ran two statements for every stale read.
+    pub(crate) fn calculate_ts_with_read_staleness(&mut self, seconds: i64) -> Result<u64, DriverError> {
+        // Go `GetStmtTimestamp`: the statement clock, in milliseconds.
+        let now_physical = self.statement_clock_ms();
+        Ok(self.read_staleness_ts_at(now_physical, seconds))
+    }
+
+    /// Go `getStmtTimestamp` as `GetStmtTimestamp` reads it, in Unix
+    /// milliseconds: the `injectNow` failpoint, else the clock a statement's
+    /// `NOW()` reads (the stale TSO of an `AS OF` when installed, else an
+    /// explicit `@@timestamp`, else the wall clock; the statement context's
+    /// `with_lazy_clock`). Only the instant matters, not the zone.
+    fn statement_clock_ms(&self) -> i64 {
+        if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/expression/injectNow") {
+            return value.int().saturating_mul(1000);
+        }
+        let (seconds, nanos, _) = tidb_tblctx::resolve_statement_clock(
+            self.stale_tso_now.or_else(|| self.vars.timestamp_override()),
+            &tidb_datatype::SessionTimeZone::utc(),
+        );
+        // Go `oracle.GoTimeToTS`: whole milliseconds, truncated.
+        seconds.saturating_mul(1000).saturating_add(i64::from(nanos / 1_000_000))
+    }
+
+    /// The rest of Go `CalculateTsWithReadStaleness` at statement clock
+    /// `now_physical` (ms): `now + readStaleness`, clamped by
+    /// `CalAppropriateTime` between it and `now` at the stores' min SafeTS
+    /// (`GetStmtMinSafeTime`; zero without a store). A read above the
+    /// SafeTS is validated when its snapshot opens (`ValidateSnapshotReadTS`
+    /// against the oracle's cached latest TSO, `TikvStore::validate_read_ts`).
+    fn read_staleness_ts_at(&self, now_physical: i64, seconds: i64) -> u64 {
+        let staleness_ms = i64::try_from(seconds.unsigned_abs().saturating_mul(1000)).unwrap_or(i64::MAX);
+        let min_physical = now_physical.saturating_sub(staleness_ms).max(0);
+        let min_safe_ts = self
+            .min_safe_ts_provider
+            .as_ref()
+            .map_or(0, |provider| provider(&tidb_config::tikvcfg::get_txn_scope_from_config()));
+        let safe_physical = tikv_client::oracle::extract_physical(min_safe_ts);
+        let read_physical = safe_physical.clamp(min_physical, now_physical);
+        tikv_client::oracle::compose_ts(read_physical, 0)
+    }
+
+    /// The previous computation, kept for the tests that pin the direct one
+    /// to it: `NOW(6)` evaluated by an internal SELECT and read back as an
+    /// `AS OF` value.
+    #[cfg(test)]
+    pub(crate) fn calculate_ts_with_read_staleness_via_sql(&mut self, seconds: i64) -> Result<u64, DriverError> {
         let advisor = self.stmt_txn_plan_advisor.take();
         let now = self.eval_value(&tidb_ast::Expr::Func {
             name: "NOW".into(),
@@ -3774,24 +3821,8 @@ impl Session {
         });
         self.stmt_txn_plan_advisor = advisor;
         let now = now?;
-        let now_ts = self.as_of_value_to_ts(&tidb_ast::Expr::String(
-            now.sql_string().unwrap_or_default(),
-        ))?;
-        // Go `CalculateTsWithReadStaleness`: `now + readStaleness`, clamped
-        // by `CalAppropriateTime` between it and `now` at the stores' min
-        // SafeTS (`GetStmtMinSafeTime`; zero without a store). A read above
-        // the SafeTS is validated when its snapshot opens
-        // (`ValidateSnapshotReadTS`).
-        let staleness_ms = i64::try_from(seconds.unsigned_abs().saturating_mul(1000)).unwrap_or(i64::MAX);
-        let now_physical = tikv_client::oracle::extract_physical(now_ts);
-        let min_physical = now_physical.saturating_sub(staleness_ms).max(0);
-        let min_safe_ts = self
-            .min_safe_ts_provider
-            .as_ref()
-            .map_or(0, |provider| provider(&tidb_config::tikvcfg::get_txn_scope_from_config()));
-        let safe_physical = tikv_client::oracle::extract_physical(min_safe_ts);
-        let read_physical = safe_physical.clamp(min_physical, now_physical);
-        Ok(tikv_client::oracle::compose_ts(read_physical, 0))
+        let now_ts = self.as_of_value_to_ts(&tidb_ast::Expr::String(now.sql_string().unwrap_or_default()))?;
+        Ok(self.read_staleness_ts_at(tikv_client::oracle::extract_physical(now_ts), seconds))
     }
 
     fn refuse_pinned_historical_read(&mut self, stmt: &Stmt) -> Result<(), DriverError> {
