@@ -115,6 +115,7 @@ mod sql_arenas {
                     return None;
                 }
                 list.push(idx);
+                keep_arena(idx);
                 if let Some(hook) = REGISTER_HOOK.get() {
                     hook(idx);
                 }
@@ -131,6 +132,25 @@ mod sql_arenas {
             }
         });
         Some(arena_idx)
+    }
+
+    /// Keeps a parked thread bound to `arena`.
+    ///
+    /// When the last thread leaves an arena, jemalloc returns all of its
+    /// unused pages to the OS. With one worker per arena every
+    /// [`with_engine_arena`] would do that: an `madvise`, then page faults for
+    /// the next statement. Without the thread this only costs time.
+    fn keep_arena(arena: u32) {
+        let _ = std::thread::Builder::new()
+            .name("sql-arena-keep".to_owned())
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                if set_arena(arena).is_some() {
+                    loop {
+                        std::thread::park();
+                    }
+                }
+            });
     }
 
     thread_local! {

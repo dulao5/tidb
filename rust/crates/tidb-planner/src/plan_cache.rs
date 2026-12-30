@@ -704,6 +704,10 @@ impl CachedPlan {
     }
 
     /// A copy an execution owns, sharing the entry's digest.
+    ///
+    /// The preprocessed statement is not shared: it is validated against the
+    /// variable-table generation, which only identifies a state within one
+    /// session, and its spare tree serves one execution at a time.
     pub fn clone_for_execution(&self) -> Self {
         Self {
             statement: self.statement.clone(),
@@ -712,7 +716,7 @@ impl CachedPlan {
             generation: self.generation,
             digest: std::sync::Arc::clone(&self.digest),
             column_infos: std::sync::Arc::clone(&self.column_infos),
-            preprocessed: std::sync::Arc::clone(&self.preprocessed),
+            preprocessed: std::sync::Arc::default(),
             masking_policy_checks: std::sync::Arc::clone(&self.masking_policy_checks),
         }
     }
@@ -1142,6 +1146,35 @@ pub struct SessionPlanCache {
     /// generation it was parsed at, plus one (zero: never parsed).
     capacity_generation: std::sync::atomic::AtomicU64,
     capacity: std::sync::atomic::AtomicUsize,
+    /// This session's copies of instance-cache entries, most recently used
+    /// last. See [`SessionPlanCache::execution_copy`].
+    copies: Mutex<Vec<ExecutionCopy>>,
+}
+
+/// The most copies of instance-cache entries one session keeps.
+const MAX_SESSION_EXECUTION_COPIES: usize = 32;
+/// The most memory every session's kept copies may take together. Past it an
+/// execution's copy is dropped with the execution.
+const MAX_EXECUTION_COPIES_BYTES: usize = 512 << 20;
+/// What a parameter marker adds to a copy: its node and shared state in the
+/// bound statement and in the preprocessed one, and its values.
+const EXECUTION_COPY_BYTES_PER_PARAMETER: usize = 1 << 10;
+
+static EXECUTION_COPIES_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A session's own copy of an instance-cache entry, kept between executions.
+struct ExecutionCopy {
+    /// The entry it was copied from. Holding the allocation keeps its address
+    /// from naming another entry.
+    entry: std::sync::Weak<Mutex<CachedPlan>>,
+    plan: CachedPhysicalPlan,
+    bytes: usize,
+}
+
+impl Drop for ExecutionCopy {
+    fn drop(&mut self) {
+        EXECUTION_COPIES_BYTES.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 impl std::fmt::Debug for SessionPlanCache {
@@ -1260,6 +1293,7 @@ impl SessionPlanCache {
             state.plans.delete_all();
             state.account(size, memory);
         }
+        self.copies.lock().expect("execution copies poisoned").clear();
     }
 
     /// Number of retained physical entries (parameter variants count separately).
@@ -1299,6 +1333,50 @@ impl SessionPlanCache {
         result
     }
 
+    /// The copy of an instance-cache entry this execution binds.
+    ///
+    /// Go clones the entry's plan for every execution, which leaves the
+    /// statement alone. Here a copy also owns its marker-bearing statement,
+    /// so a fresh one costs a walk and a copy of the whole tree. A session
+    /// keeps its copy and binds it again while the instance cache still
+    /// serves the same entry and no execution holds the copy, exactly as the
+    /// session plan cache binds its own entry again.
+    fn execution_copy(&self, entry: &CachedPhysicalPlan, parameters: usize) -> CachedPhysicalPlan {
+        let mut copies = self.copies.lock().expect("execution copies poisoned");
+        let found = copies
+            .iter()
+            .rposition(|copy| std::ptr::eq(copy.entry.as_ptr(), Arc::as_ptr(entry)));
+        if let Some(index) = found {
+            // Only this list hands the copy out, under its lock.
+            if Arc::strong_count(&copies[index].plan) == 1 {
+                let plan = Arc::clone(&copies[index].plan);
+                copies[index..].rotate_left(1);
+                return plan;
+            }
+        }
+        let begin = std::time::Instant::now();
+        let copied = entry.lock().expect("cached plan poisoned").clone_for_execution();
+        let bytes = usize::try_from(copied.memory_usage()).unwrap_or(0)
+            + parameters * EXECUTION_COPY_BYTES_PER_PARAMETER;
+        let plan = Arc::new(Mutex::new(copied));
+        tidb_planner_core_metrics::get_plan_cache_clone_duration().observe(begin.elapsed().as_secs_f64());
+        if found.is_some() {
+            return plan;
+        }
+        // Entries the instance cache evicted are never asked for again.
+        copies.retain(|copy| copy.entry.strong_count() > 0);
+        if copies.len() >= MAX_SESSION_EXECUTION_COPIES {
+            copies.remove(0);
+        }
+        let ordering = std::sync::atomic::Ordering::Relaxed;
+        if EXECUTION_COPIES_BYTES.fetch_add(bytes, ordering) + bytes > MAX_EXECUTION_COPIES_BYTES {
+            EXECUTION_COPIES_BYTES.fetch_sub(bytes, ordering);
+            return plan;
+        }
+        copies.push(ExecutionCopy { entry: Arc::downgrade(entry), plan: Arc::clone(&plan), bytes });
+        plan
+    }
+
     /// Go `lookupPlanCache`: the entry for `key` whose parameter types fit.
     pub fn get(
         &self,
@@ -1313,17 +1391,7 @@ impl SessionPlanCache {
                 .clone()
             {
                 let value = instance.get(&self.instance_key(key), parameter_types)?;
-                let begin = std::time::Instant::now();
-                let plan = Arc::new(Mutex::new(
-                    value
-                        .plan
-                        .lock()
-                        .expect("cached plan poisoned")
-                        .clone_for_execution(),
-                ));
-                tidb_planner_core_metrics::get_plan_cache_clone_duration()
-                    .observe(begin.elapsed().as_secs_f64());
-                return Some(plan);
+                return Some(self.execution_copy(&value.plan, parameter_types.len()));
             }
         }
         self.mutate(|plans| plans.get(key, parameter_types).map(|entry| entry.plan))
@@ -1346,17 +1414,7 @@ impl SessionPlanCache {
                 let owned_key = key.to_owned_key();
                 let owned_types: Arc<[PreparedParameterType]> = Arc::from(parameter_types);
                 let value = instance.get(&self.instance_key(&owned_key), &owned_types)?;
-                let begin = std::time::Instant::now();
-                let plan = Arc::new(Mutex::new(
-                    value
-                        .plan
-                        .lock()
-                        .expect("cached plan poisoned")
-                        .clone_for_execution(),
-                ));
-                tidb_planner_core_metrics::get_plan_cache_clone_duration()
-                    .observe(begin.elapsed().as_secs_f64());
-                return Some(plan);
+                return Some(self.execution_copy(&value.plan, parameter_types.len()));
             }
         }
         let view: &dyn crate::plan_cache_utils::PhysicalPlanCacheKeyView = key;

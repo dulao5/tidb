@@ -3758,3 +3758,37 @@ fn the_mdl_schema_check_looks_up_only_a_moved_schema() {
     let version = latest.0.schema_meta_version();
     assert_eq!(check(&mut own, &latest), (id, version, false));
 }
+
+/// A session keeps its copy of an instance-cache entry: its steady
+/// executions walk no statement and rebind the tree of the previous one,
+/// also between another session's executions of the same entry and between a
+/// router's one-shot `tidb_one_txn_start_ts`.
+#[test]
+fn instance_plan_cache_executions_reuse_the_sessions_copy() {
+    use tidb_param::PreparedValue::SignedLongLong as V;
+    let mut first = shared_cache_session(2);
+    let mut peer = Session::with_catalog(first.shared_catalog());
+    let sql = "UPDATE cache_lifecycle SET v = v + ? WHERE id = ?";
+    let mut prepared = Vec::new();
+    for session in [&mut first, &mut peer] {
+        session.run("SET GLOBAL tidb_enable_instance_plan_cache=ON").unwrap();
+        prepared.push(session.prepare_stmt(sql).unwrap());
+    }
+    for _ in 0..3 {
+        first.execute_prepared_stmt(&prepared[0], &[V(0), V(1)]).unwrap();
+        peer.execute_prepared_stmt(&prepared[1], &[V(0), V(2)]).unwrap();
+    }
+    let rebound = || crate::dispatch::REBOUND_DML_TREES.with(std::cell::Cell::get);
+    let (walks, trees) = (tidb_planner::plan_cache::marker_walks(), rebound());
+    for _ in 0..4 {
+        first.execute_prepared_stmt(&prepared[0], &[V(1), V(1)]).unwrap();
+        peer.execute_prepared_stmt(&prepared[1], &[V(2), V(2)]).unwrap();
+        first.run("SET SESSION tidb_one_txn_start_ts = 0").unwrap();
+    }
+    assert_eq!(tidb_planner::plan_cache::marker_walks(), walks, "an execution walked its statement");
+    assert_eq!(rebound() - trees, 8, "every execution rebinds its session's tree");
+    assert_eq!(
+        row_text(first.run("SELECT v FROM cache_lifecycle ORDER BY id")),
+        [["14"], ["28"]].map(|row| row.map(str::to_owned).to_vec())
+    );
+}

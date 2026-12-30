@@ -2643,7 +2643,13 @@ impl SessionVars {
         if let Some(other) = alias_of(&key) {
             self.note_system_change(other);
         }
-        self.generation += 1;
+        // tidb-one's router arms this one-shot value before a `BEGIN` it
+        // hands to another node, once per transaction. The transaction takes
+        // it from its typed field; nothing derived under a generation reads
+        // it, so it must not expire what every statement caches.
+        if key != "tidb_one_txn_start_ts" {
+            self.generation += 1;
+        }
         Ok(())
     }
 
